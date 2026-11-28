@@ -1,12 +1,12 @@
 import "./load-env.mjs";
 import pg from "pg";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import {
   PartnerError, createPartnerKey, matchesPartnerKey, parsePartnerKey,
   partnerExpiry, partnerInvalid, partnerName, partnerScopes, partnerSlug, partnerUuid,
 } from "./partner-security.mjs";
 import { parseExternalResourceId, parsePartnerClaimToken } from "./partner-resources.mjs";
-import { digestSessionToken, verifyPassword } from "./security.mjs";
+import { digestSessionToken, hashPassword, verifyPassword } from "./security.mjs";
 import { SESSION_MAX_AGE_SECONDS } from "./session-policy.mjs";
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
@@ -100,6 +100,15 @@ export function createPartnerStore(database = pool) {
          VALUES ($1, $2, $3, $4, $5, $6)`,
         [partnerId, applicationId, credentialId, action, resourceId, partnerEventId]);
     }
+  }
+
+  async function adminAudit(client, { actorUserId = null, partnerId, applicationId = null,
+    credentialId = null, deliveryId = null, action, resourceId }) {
+    await client.query(
+      `INSERT INTO partner_admin_audit_logs
+         (actor_user_id, partner_id, application_id, credential_id, delivery_id, action, resource_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [actorUserId, partnerId, applicationId, credentialId, deliveryId, action, resourceId]);
   }
 
   async function participantHistory(client, { participant, action, actorType, actorUserId = null, socialTribeId = null }) {
@@ -232,18 +241,21 @@ export function createPartnerStore(database = pool) {
   }
 
   return {
-    async createPartner({ slug, name }) {
+    async createPartner({ slug, name, actorUserId = null }) {
       slug = partnerSlug(slug); name = partnerName(name);
       return transaction(async client => {
         const inserted = await client.query("INSERT INTO partners (slug, name) VALUES ($1, $2) ON CONFLICT (slug) DO NOTHING RETURNING *", [slug, name]);
         const row = inserted.rows[0] ?? (await client.query("SELECT * FROM partners WHERE slug = $1 FOR SHARE", [slug])).rows[0];
         if (row.name !== name) throw new PartnerError(409, "identity_conflict", "O slug já está associado a outros dados.");
-        if (inserted.rowCount) await audit(client, { partnerId: row.id, action: "partner.created", resourceId: row.id });
+        if (inserted.rowCount) {
+          await audit(client, { partnerId: row.id, action: "partner.created", resourceId: row.id });
+          if (actorUserId) await adminAudit(client, { actorUserId, partnerId: row.id, action: "partner.created", resourceId: row.id });
+        }
         return partnerDto(row);
       });
     },
 
-    async createApplication({ partnerId, slug, name, scopes, requestsPerMinute = 120 }) {
+    async createApplication({ partnerId, slug, name, scopes, requestsPerMinute = 120, actorUserId = null }) {
       partnerId = partnerUuid(partnerId); slug = partnerSlug(slug); name = partnerName(name); scopes = partnerScopes(scopes);
       if (!Number.isInteger(requestsPerMinute) || requestsPerMinute < 1 || requestsPerMinute > 10000) throw partnerInvalid("Limite por minuto inválido (1–10000).");
       return transaction(async client => {
@@ -257,7 +269,11 @@ export function createPartnerStore(database = pool) {
         if (row.name !== name || JSON.stringify([...row.scopes].sort()) !== JSON.stringify(scopes) || row.requests_per_minute !== requestsPerMinute) {
           throw new PartnerError(409, "identity_conflict", "O slug da aplicação já está associado a outros dados.");
         }
-        if (inserted.rowCount) await audit(client, { partnerId, applicationId: row.id, action: "application.created", resourceId: row.id });
+        if (inserted.rowCount) {
+          await audit(client, { partnerId, applicationId: row.id, action: "application.created", resourceId: row.id });
+          if (actorUserId) await adminAudit(client, { actorUserId, partnerId, applicationId: row.id,
+            action: "application.created", resourceId: row.id });
+        }
         return applicationDto(row);
       });
     },
@@ -272,14 +288,148 @@ export function createPartnerStore(database = pool) {
       });
     },
 
-    async revokeKey(id) {
+    async listAdminPartners() {
+      const partners = (await database.query("SELECT * FROM partners ORDER BY created_at DESC, id")).rows;
+      const applications = (await database.query("SELECT * FROM partner_applications ORDER BY created_at DESC, id")).rows;
+      const credentials = (await database.query("SELECT * FROM partner_api_keys ORDER BY created_at DESC, id")).rows;
+      const byApplication = new Map();
+      for (const row of credentials) {
+        const items = byApplication.get(row.application_id) ?? [];
+        items.push(keyDto(row));
+        byApplication.set(row.application_id, items);
+      }
+      const appsByPartner = new Map();
+      for (const row of applications) {
+        const items = appsByPartner.get(row.partner_id) ?? [];
+        items.push({ ...applicationDto(row), credentials: byApplication.get(row.id) ?? [] });
+        appsByPartner.set(row.partner_id, items);
+      }
+      return partners.map(row => ({ ...partnerDto(row), applications: appsByPartner.get(row.id) ?? [] }));
+    },
+
+    async createCredentialDelivery({ applicationId, recipientEmail, label, scopes, expiresAt, actorUserId }) {
+      applicationId = partnerUuid(applicationId);
+      label = partnerName(label);
+      expiresAt = partnerExpiry(expiresAt);
+      if (typeof recipientEmail !== "string" || recipientEmail.trim().length > 254 ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail.trim())) {
+        throw partnerInvalid("Informe um email de contato válido.");
+      }
+      recipientEmail = recipientEmail.trim().toLowerCase();
+      if (scopes !== undefined) scopes = partnerScopes(scopes);
+
+      const linkToken = randomBytes(32).toString("base64url");
+      const verificationCode = randomInt(0, 1_000_000).toString().padStart(6, "0");
+      const verificationCodeHash = await hashPassword(verificationCode);
+      const linkTokenHash = claimTokenHash(linkToken);
+      const delivery = await transaction(async client => {
+        const { partner, app } = await lockApplication(client, applicationId);
+        if (partner.status !== "active" || app.status !== "active") {
+          throw new PartnerError(409, "integration_disabled", "Integração desativada.");
+        }
+        const requestedScopes = scopes ?? app.scopes;
+        if (requestedScopes.some(scope => !app.scopes.includes(scope))) {
+          throw partnerInvalid("Escopos da credencial excedem os da aplicação.");
+        }
+        const inserted = await client.query(
+          `INSERT INTO partner_credential_deliveries
+             (partner_id, application_id, recipient_email, label, scopes, expires_at,
+              link_token_hash, verification_code_hash, delivery_expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + INTERVAL '30 minutes')
+           RETURNING id, delivery_expires_at`,
+          [partner.id, app.id, recipientEmail, label, requestedScopes, expiresAt, linkTokenHash, verificationCodeHash]);
+        const row = inserted.rows[0];
+        await adminAudit(client, { actorUserId, partnerId: partner.id, applicationId: app.id,
+          deliveryId: row.id, action: "credential.delivery_requested", resourceId: row.id });
+        return { id: row.id, email: recipientEmail, deliveryExpiresAt: row.delivery_expires_at };
+      });
+      return { ...delivery, linkToken, verificationCode };
+    },
+
+    async cancelCredentialDelivery(deliveryId, actorUserId = null) {
+      deliveryId = partnerUuid(deliveryId);
+      return transaction(async client => {
+        const row = (await client.query(
+          `UPDATE partner_credential_deliveries
+           SET cancelled_at = COALESCE(cancelled_at, clock_timestamp()),
+               verification_code_hash = '', recipient_email = NULL
+           WHERE id = $1 AND claimed_at IS NULL
+           RETURNING id, partner_id, application_id`, [deliveryId])).rows[0];
+        if (!row) return false;
+        if (actorUserId) await adminAudit(client, { actorUserId, partnerId: row.partner_id,
+          applicationId: row.application_id, deliveryId: row.id,
+          action: "credential.delivery_cancelled", resourceId: row.id });
+        return true;
+      });
+    },
+
+    async expirePendingCredentialDeliveries() {
+      return transaction(async client => (await client.query(
+        `UPDATE partner_credential_deliveries
+         SET cancelled_at = clock_timestamp(), verification_code_hash = '', recipient_email = NULL
+         WHERE delivery_expires_at <= clock_timestamp()
+           AND claimed_at IS NULL AND cancelled_at IS NULL
+         RETURNING id`)).rowCount);
+    },
+
+    async claimCredentialDelivery({ linkToken, verificationCode }) {
+      if (typeof linkToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(linkToken) ||
+          typeof verificationCode !== "string" || !/^\d{6}$/.test(verificationCode)) {
+        throw new PartnerError(400, "invalid_delivery", "O link, código ou prazo de resgate é inválido.");
+      }
+      const outcome = await transaction(async client => {
+        const row = (await client.query(
+          `SELECT * FROM partner_credential_deliveries
+           WHERE link_token_hash = $1 FOR UPDATE`, [claimTokenHash(linkToken)])).rows[0];
+        if (!row || row.claimed_at || row.cancelled_at || row.attempts >= 5 ||
+            new Date(row.delivery_expires_at).getTime() <= Date.now()) return { invalid: true };
+        const codeMatches = await verifyPassword(verificationCode, row.verification_code_hash);
+        if (!codeMatches) {
+          await client.query(
+            `UPDATE partner_credential_deliveries
+             SET attempts = attempts + 1,
+                 cancelled_at = CASE WHEN attempts + 1 >= 5 THEN clock_timestamp() ELSE cancelled_at END,
+                 verification_code_hash = CASE WHEN attempts + 1 >= 5 THEN '' ELSE verification_code_hash END,
+                 recipient_email = CASE WHEN attempts + 1 >= 5 THEN NULL ELSE recipient_email END
+             WHERE id = $1`, [row.id]);
+          return { invalid: true };
+        }
+        if (new Date(row.expires_at).getTime() <= Date.now()) return { invalid: true };
+        const { partner, app } = await lockApplication(client, row.application_id);
+        if (partner.id !== row.partner_id || partner.status !== "active" || app.status !== "active") {
+          return { invalid: true };
+        }
+        const issued = await insertKey(client, app, {
+          label: row.label, scopes: row.scopes, expiresAt: new Date(row.expires_at).toISOString(),
+        });
+        await client.query(
+          `UPDATE partner_credential_deliveries
+           SET claimed_at = clock_timestamp(), credential_id = $2,
+               verification_code_hash = '', recipient_email = NULL
+           WHERE id = $1`, [row.id, issued.credential.id]);
+        await adminAudit(client, { partnerId: row.partner_id, applicationId: row.application_id,
+          credentialId: issued.credential.id, deliveryId: row.id,
+          action: "credential.delivery_claimed", resourceId: row.id });
+        return { issued };
+      });
+      if (outcome.invalid) {
+        throw new PartnerError(400, "invalid_delivery", "O link, código ou prazo de resgate é inválido.");
+      }
+      return outcome.issued;
+    },
+
+    async revokeKey(id, actorUserId = null) {
       id = partnerUuid(id);
       return transaction(async client => {
         const lookup = await client.query("SELECT application_id FROM partner_api_keys WHERE id = $1", [id]);
         if (!lookup.rowCount) throw notFound();
         const { app } = await lockApplication(client, lookup.rows[0].application_id);
         const updated = await client.query("UPDATE partner_api_keys SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL RETURNING *", [id]);
-        if (updated.rowCount) await audit(client, { partnerId: app.partner_id, applicationId: app.id, credentialId: id, action: "credential.revoked", resourceId: id });
+        if (updated.rowCount) {
+          await audit(client, { partnerId: app.partner_id, applicationId: app.id, credentialId: id, action: "credential.revoked", resourceId: id });
+          if (actorUserId) await adminAudit(client, { actorUserId, partnerId: app.partner_id,
+            applicationId: app.id, credentialId: id, action: "credential.revoked", resourceId: id });
+        }
         const row = updated.rows[0] ?? (await client.query("SELECT * FROM partner_api_keys WHERE id = $1", [id])).rows[0];
         return keyDto(row);
       });
@@ -300,7 +450,7 @@ export function createPartnerStore(database = pool) {
       });
     },
 
-    async setStatus(kind, id, status) {
+    async setStatus(kind, id, status, actorUserId = null) {
       id = partnerUuid(id);
       if (!["partner", "application"].includes(kind) || !["active", "disabled"].includes(status)) throw partnerInvalid("Estado ou recurso inválido.");
       return transaction(async client => {
@@ -314,7 +464,11 @@ export function createPartnerStore(database = pool) {
         if (row.status !== status) {
           const table = kind === "partner" ? "partners" : "partner_applications";
           row = (await client.query(`UPDATE ${table} SET status = $2, updated_at = clock_timestamp() WHERE id = $1 RETURNING *`, [id, status])).rows[0];
-          await audit(client, { partnerId: kind === "partner" ? id : row.partner_id, applicationId: kind === "application" ? id : null, action: `${kind}.${status}`, resourceId: id });
+          const partnerId = kind === "partner" ? id : row.partner_id;
+          const applicationId = kind === "application" ? id : null;
+          await audit(client, { partnerId, applicationId, action: `${kind}.${status}`, resourceId: id });
+          if (actorUserId) await adminAudit(client, { actorUserId, partnerId, applicationId,
+            action: `${kind}.${status}`, resourceId: id });
         }
         return kind === "partner" ? partnerDto(row) : applicationDto(row);
       });

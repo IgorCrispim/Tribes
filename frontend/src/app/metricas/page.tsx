@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Compass,
   Heart,
+  KeyRound,
   MessageCircle,
   RefreshCw,
   Users,
@@ -134,6 +135,9 @@ export default function MetricasMvpPage() {
           </div>
           <div className="flex items-center gap-2">
             <ThemeToggle />
+            <Button variant="outline" size="sm" render={<Link href="/partners" />}>
+              <KeyRound className="size-4" /> Parceiros
+            </Button>
             <label className="sr-only" htmlFor="metrics-range">Período das métricas</label>
             <select
               id="metrics-range"

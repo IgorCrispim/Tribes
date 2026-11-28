@@ -15,6 +15,7 @@ import { handleSocialRequest } from "./social-api.mjs";
 import { deleteExpiredTribeMessages, getSessionUser, initializeSocialStore } from "./social-store.mjs";
 import { startEmailQueueWorker } from "./email-queue-worker.mjs";
 import { handlePartnerRequest } from "./partner-api.mjs";
+import { handlePartnerAdminRequest } from "./partner-admin-api.mjs";
 import { partnerStore } from "./partner-store.mjs";
 
 const PORT = Number(process.env.PORT ?? 4000);
@@ -98,6 +99,7 @@ const server = createServer(async (request, response) => {
   if (origin && !["GET", "HEAD", "OPTIONS"].includes(request.method ?? "GET") && !isAllowedFrontendOrigin(origin)) {
     return sendJson(response, 403, { error: "Origem da requisição não permitida." });
   }
+  if (await handlePartnerAdminRequest(request, response, new URL(request.url ?? "/", "http://localhost"))) return;
 
   if (request.method === "GET" && pathname === "/health") {
     try {
@@ -214,6 +216,16 @@ Promise.all([checkDatabase(), initializeSocialStore()])
     await cleanupPartnerParticipants();
     const participantCleanupTimer = setInterval(() => void cleanupPartnerParticipants(), 24 * 60 * 60 * 1000);
     participantCleanupTimer.unref();
+    const expirePartnerKeyDeliveries = async () => {
+      try {
+        await partnerStore.expirePendingCredentialDeliveries();
+      } catch {
+        console.error("Falha ao expirar links pendentes de entrega de credenciais de parceiros.");
+      }
+    };
+    void expirePartnerKeyDeliveries();
+    const partnerKeyDeliveryCleanupTimer = setInterval(() => void expirePartnerKeyDeliveries(), 60 * 60 * 1000);
+    partnerKeyDeliveryCleanupTimer.unref();
     startEmailQueueWorker();
     const cleanupOldAnalytics = async () => {
       try {

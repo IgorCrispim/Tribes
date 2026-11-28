@@ -49,6 +49,11 @@ ações sociais na Tribes. Veja o provisionamento operacional e contrato em
 continuam independentes. Os testes completos rodam em ambiente efêmero e isolado
 com `compose.test.yaml`, conforme a documentação da API.
 
+O painel `/partners` permite aos mesmos emails configurados em `METRICS_ADMIN_EMAILS`
+cadastrar empresas, aplicações e solicitar credenciais. A chave é enviada por um
+link e código ao email do contato, e só é gerada após a confirmação; ela aparece uma
+única vez na página `/partners/resgatar`.
+
 ## Como executar com Docker
 
 ```bash

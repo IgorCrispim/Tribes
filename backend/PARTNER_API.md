@@ -298,6 +298,30 @@ na mesma transação; duas rotações concorrentes da mesma chave têm somente u
 sucesso. Para uma transição com sobreposição, emita outra chave, configure o
 servidor parceiro e então revogue a anterior.
 
+### Painel e entrega de chaves por email
+
+O painel `/partners` permite cadastrar parceiros e aplicações, configurar escopos
+e limites, consultar credenciais emitidas e ativar/desativar integrações. O painel e
+suas rotas administrativas usam a mesma sessão Tribes e a allowlist
+`METRICS_ADMIN_EMAILS` do `/metricas`; cada requisição é autorizada novamente no
+backend. Alterações exigem uma origem frontend permitida.
+
+Ao solicitar uma chave, o administrador informa o email do contato, o rótulo,
+escopos contidos nos da aplicação e a validade. A Tribes envia para esse email uma
+mensagem com um link e um código de seis dígitos. Ambos expiram em 30 minutos; o
+código aceita até cinco tentativas. O link carrega um token de uso único no fragmento
+da URL e não mostra a chave. O contato informa o código na página
+`/partners/resgatar`; só então a API cria a chave e a exibe uma vez. O banco armazena
+somente o hash da chave, do token e uma derivação scrypt do código. Links expirados,
+resgatados ou cancelados não podem ser reutilizados; emails e códigos de solicitações
+expiradas são removidos pela limpeza periódica. A chave não pode ser reenviada ou
+recuperada: se for perdida, um administrador precisa emitir uma nova.
+
+O email usa o provedor já configurado (`EMAIL_PROVIDER`, `EMAIL_FROM` e
+`FRONTEND_URL`). Se o envio falhar, a entrega pendente é cancelada e nenhuma chave
+fica ativa. A auditoria administrativa registra o usuário que cadastrou o parceiro,
+a aplicação ou solicitou a entrega, sem armazenar chave ou código.
+
 ## Autenticação e status
 
 ```bash
