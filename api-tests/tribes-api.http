@@ -1,0 +1,236 @@
+@baseUrl = http://localhost:4317
+@partnerApiKey = {{$processEnv TRIBES_PARTNER_API_KEY}}
+@partnerApplicationId = {{$processEnv TRIBES_PARTNER_APPLICATION_ID}}
+@socialSession = {{$processEnv TRIBES_SOCIAL_SESSION}}
+@testEmail = {{$processEnv TRIBES_TEST_EMAIL}}
+@registrationToken = {{$processEnv TRIBES_REGISTRATION_TOKEN}}
+@testPassword = {{$processEnv TRIBES_TEST_PASSWORD}}
+@socialTribeId = {{$processEnv TRIBES_TEST_SOCIAL_TRIBE_ID}}
+@participantId = {{$processEnv TRIBES_TEST_PARTICIPANT_ID}}
+@linkConfirmationToken = {{$processEnv TRIBES_LINK_CONFIRMATION_TOKEN}}
+@claimToken = {{$processEnv TRIBES_CLAIM_TOKEN}}
+@rotatedClaimToken = {{$processEnv TRIBES_ROTATED_CLAIM_TOKEN}}
+@claimConfirmationToken = {{$processEnv TRIBES_CLAIM_CONFIRMATION_TOKEN}}
+
+# Defina variáveis sensíveis somente no ambiente local do cliente HTTP.
+# Use identificadores descartáveis; não reutilize IDs de usuários ou eventos reais.
+@externalTribeId = tribes-api-http-test
+@externalEventId = tribes-api-http-event-test
+@externalParticipantId = tribes-api-http-participant-test
+
+###############################################################################
+# AUTENTICAÇÃO DE PARCEIRO
+###############################################################################
+
+### 1. Consultar status da API de parceiros — verificado: 200
+GET {{baseUrl}}/api/v1/partners/status
+Authorization: Bearer {{partnerApiKey}}
+Accept: application/json
+
+
+### 2. Testar autenticação sem chave — verificado anteriormente: 401
+GET {{baseUrl}}/api/v1/partners/status
+Accept: application/json
+
+
+### 3. Testar autenticação com chave inválida — verificado anteriormente: 401
+GET {{baseUrl}}/api/v1/partners/status
+Authorization: Bearer tribes_pk_chave_invalida
+Accept: application/json
+
+
+###############################################################################
+# CONTA SOCIAL LOCAL DE TESTE
+###############################################################################
+
+### 4. Solicitar cadastro da conta descartável — verificado: 202
+POST {{baseUrl}}/api/auth/register
+Content-Type: application/json
+Accept: application/json
+
+{
+  "email": "{{testEmail}}"
+}
+
+
+### 5. Concluir cadastro usando o token recebido no MailHog local — verificado: 201
+POST {{baseUrl}}/api/auth/register/complete
+Content-Type: application/json
+Accept: application/json
+
+{
+  "token": "{{registrationToken}}",
+  "name": "Tribes API Test",
+  "password": "{{testPassword}}"
+}
+
+
+### 6. Obter sessão pelo login existente — verificado: 200
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+Accept: application/json
+
+{
+  "email": "{{testEmail}}",
+  "password": "{{testPassword}}"
+}
+
+
+### 7. Criar tribo social descartável — verificado: 201
+POST {{baseUrl}}/api/tribes
+Cookie: tribes_session={{socialSession}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "name": "Tribes API HTTP Test",
+  "description": "Tribo descartável para o teste local da API de parceiros.",
+  "category": "Testes",
+  "format": "Online",
+  "city": "Belo Horizonte",
+  "isPrivate": false
+}
+
+
+###############################################################################
+# RECURSOS PROVISIONAIS DO PARCEIRO
+###############################################################################
+
+### 8. Criar tribo provisional — verificado: 201; exige organizers:write
+POST {{baseUrl}}/api/v1/partners/tribes
+Authorization: Bearer {{partnerApiKey}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "externalTribeId": "{{externalTribeId}}",
+  "name": "Tribes API HTTP Test",
+  "description": "Tribo provisional descartável para testes locais.",
+  "category": "Testes",
+  "format": "Online",
+  "city": "Belo Horizonte"
+}
+
+
+### 9. Criar evento provisional — verificado: 201; exige events:write
+POST {{baseUrl}}/api/v1/partners/events
+Authorization: Bearer {{partnerApiKey}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "externalEventId": "{{externalEventId}}",
+  "externalTribeId": "{{externalTribeId}}",
+  "title": "Tribes API HTTP Test Event",
+  "description": "Evento descartável para teste local de participantes.",
+  "startsAt": "2040-04-05T18:00:00Z",
+  "endsAt": "2040-04-05T20:00:00Z",
+  "location": "Sala de testes local"
+}
+
+
+###############################################################################
+# CONSENTIMENTO E CICLO DO PARTICIPANTE
+###############################################################################
+
+### 10. Pré-visualizar vínculo entre tribos — verificado: 200; exige socialSession
+POST {{baseUrl}}/api/tribes/{{socialTribeId}}/partner-links/preview
+Cookie: tribes_session={{socialSession}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "applicationId": "{{partnerApplicationId}}",
+  "externalTribeId": "{{externalTribeId}}"
+}
+
+
+### 11. Confirmar vínculo entre tribos — verificado: 201; exige a mesma socialSession
+POST {{baseUrl}}/api/tribes/{{socialTribeId}}/partner-links/confirm
+Cookie: tribes_session={{socialSession}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "confirmationToken": "{{linkConfirmationToken}}"
+}
+
+
+### 12. Registrar participante — contrato espera 201; tentativa local retornou 503
+# Bloqueio local encontrado: migration 1011 consta aplicada, mas a função
+# record_partner_participant_claim_token_hash não existe no banco.
+POST {{baseUrl}}/api/v1/partners/events/{{externalEventId}}/participants/{{externalParticipantId}}
+Authorization: Bearer {{partnerApiKey}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "claimToken": "{{claimToken}}"
+}
+
+
+### 13. Renovar claim token — não executado: depende do registro do participante
+PUT {{baseUrl}}/api/v1/partners/events/{{externalEventId}}/participants/{{externalParticipantId}}/claim-token
+Authorization: Bearer {{partnerApiKey}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "claimToken": "{{rotatedClaimToken}}"
+}
+
+
+### 14. Pré-visualizar resgate — não executado: exige participante registrado e sessão social
+POST {{baseUrl}}/api/partner-participants/preview
+Cookie: tribes_session={{socialSession}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "claimToken": "{{rotatedClaimToken}}"
+}
+
+
+### 15. Confirmar vínculo do participante — não executado: depende da prévia
+POST {{baseUrl}}/api/partner-participants/confirm
+Cookie: tribes_session={{socialSession}}
+Content-Type: application/json
+Accept: application/json
+
+{
+  "confirmationToken": "{{claimConfirmationToken}}"
+}
+
+
+### 16. Consultar participantes vinculados à conta — não executado
+GET {{baseUrl}}/api/me/partner-participants
+Cookie: tribes_session={{socialSession}}
+Accept: application/json
+
+
+### 17. Desvincular participante da conta — não executado
+DELETE {{baseUrl}}/api/me/partner-participants/{{participantId}}
+Cookie: tribes_session={{socialSession}}
+Accept: application/json
+
+
+### 18. Revogar vínculo social entre as tribos — não executado
+DELETE {{baseUrl}}/api/tribes/{{socialTribeId}}/partner-links/{{partnerApplicationId}}/{{externalTribeId}}
+Cookie: tribes_session={{socialSession}}
+Accept: application/json
+
+
+### 19. Cancelar registro do participante — não executado; exige participants:write
+DELETE {{baseUrl}}/api/v1/partners/events/{{externalEventId}}/participants/{{externalParticipantId}}
+Authorization: Bearer {{partnerApiKey}}
+Accept: application/json
+
+
+# O cancelamento global do evento é terminal e não foi necessário neste ciclo.
+# Se quiser exercitá-lo, use somente um evento descartável após os demais testes:
+# POST {{baseUrl}}/api/v1/partners/events/{{externalEventId}}/cancel
+# Authorization: Bearer {{partnerApiKey}}
+# Content-Type: application/json
+# Accept: application/json
+#
+# {}
