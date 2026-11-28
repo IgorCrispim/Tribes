@@ -64,3 +64,12 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT) FROM PUBLIC;
+
+DO $runtime_execute$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tribes_app') THEN
+    GRANT EXECUTE ON FUNCTION record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT)
+      TO tribes_app;
+  END IF;
+END;
+$runtime_execute$;

@@ -51,10 +51,13 @@ test("runtime role policy continues rejecting superuser, ownership, memberships,
   );
 });
 
-test("runtime role bootstrap explicitly creates and alters tribes_app with NOBYPASSRLS", async () => {
+test("runtime role bootstrap creates a restricted role without broad table or default grants", async () => {
   const script = await readFile(new URL("../postgres-init-runtime-role.sh", import.meta.url), "utf8");
   assert.match(script, /CREATE ROLE tribes_app[\s\S]*?NOSUPERUSER NOBYPASSRLS/);
   assert.match(script, /ALTER ROLE tribes_app[\s\S]*?NOSUPERUSER NOBYPASSRLS/);
   assert.match(script, /WHERE NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'tribes_app'\)/);
+  assert.match(script, /GRANT CONNECT ON DATABASE/);
+  assert.match(script, /GRANT USAGE ON SCHEMA public/);
+  assert.doesNotMatch(script, /ON ALL TABLES|ON ALL SEQUENCES|ALTER DEFAULT PRIVILEGES/);
   assert.doesNotMatch(script, /ALTER ROLE tribes_migrator/);
 });

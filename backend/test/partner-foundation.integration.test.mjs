@@ -12,11 +12,23 @@ import { createPartnerStore } from "../partner-store.mjs";
 import { createPartnerKey, PartnerError } from "../partner-security.mjs";
 import { createSessionToken, digestSessionToken } from "../security.mjs";
 import { createPartnerRequestHandler } from "../partner-api.mjs";
+import {
+  assertAppliedMigrationsVisible,
+  assertMatchingDatabaseTargets,
+  assertPartnerParticipantSecretFunction,
+  PARTNER_CLAIM_HASH_OWNER,
+  quoteIdentifier,
+  runMigrations,
+} from "../migration-runner.mjs";
 
 // Explicit opt-in, never implicitly use backend/.env or an application's DB.
 const databaseUrl = process.env.TRIBES_PARTNER_TEST_DATABASE_URL;
 const integrationTest = databaseUrl ? test : test.skip;
-const runtimeRoleIntegrationTest = databaseUrl && process.env.DATABASE_RUNTIME_ROLE ? test : test.skip;
+const runtimeDatabaseUrl = process.env.TRIBES_PARTNER_TEST_RUNTIME_DATABASE_URL;
+const runtimeRoleIntegrationTest = databaseUrl && process.env.DATABASE_RUNTIME_ROLE && runtimeDatabaseUrl ? test : test.skip;
+const migrationDatabaseUrl = process.env.TRIBES_MIGRATION_TEST_DATABASE_URL;
+const expectedMigrationHost = process.env.TRIBES_MIGRATION_TEST_EXPECTED_HOST;
+const migrationIntegrationTest = databaseUrl && migrationDatabaseUrl ? test : test.skip;
 
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/tribes_partner_test", "Use exclusivamente o banco isolado tribes_partner_test.");
@@ -31,16 +43,815 @@ async function fixture(t) {
 const migrations = new URL("../migrations/", import.meta.url);
 const expiry = () => new Date(Date.now() + 86400000).toISOString();
 const foundationFiles = ["1000_partner_foundation.sql", "1001_partner_audit_integrity.sql"];
-const resourceMigrationFiles = ["1002_partner_resources.sql", "1003_partner_social_tribe_unlink.sql", "1004_partner_event_coordinates.sql", "1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1007_partner_organizer_grants.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql"];
+const resourceMigrationFiles = ["1002_partner_resources.sql", "1003_partner_social_tribe_unlink.sql", "1004_partner_event_coordinates.sql", "1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1007_partner_organizer_grants.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql"];
 const partnerMigrationFiles = [...foundationFiles, ...resourceMigrationFiles];
 async function applyFoundation(pool) {
   for (const file of foundationFiles) await pool.query(await readFile(new URL(file, migrations), "utf8"));
 }
 
+async function readMigrationEntriesThrough(lastName) {
+  const names = (await readdir(migrations)).filter(name => name.endsWith(".sql") && name <= lastName).sort();
+  return Promise.all(names.map(async name => ({ name, sql: await readFile(new URL(name, migrations), "utf8") })));
+}
+
+async function neonCompatibleMigrationFixture(t) {
+  assert.ok(expectedMigrationHost,
+    "Set TRIBES_MIGRATION_TEST_EXPECTED_HOST to the exact isolated Neon branch hostname.");
+  assert.ok(runtimeDatabaseUrl,
+    "Set TRIBES_PARTNER_TEST_RUNTIME_DATABASE_URL to the isolated tribes_app connection.");
+
+  const migrationUrl = new URL(migrationDatabaseUrl);
+  const partnerUrl = new URL(databaseUrl);
+  const runtimeUrl = new URL(runtimeDatabaseUrl);
+
+  assert.equal(migrationUrl.hostname, expectedMigrationHost,
+    "Migration URL must use the explicitly approved isolated Neon branch host.");
+  assert.equal(partnerUrl.hostname, expectedMigrationHost,
+    "Partner URL must use the explicitly approved isolated Neon branch host.");
+  assert.equal(runtimeUrl.hostname, expectedMigrationHost,
+    "Runtime URL must use the explicitly approved isolated Neon branch host.");
+
+  assert.ok(!migrationUrl.hostname.includes("-pooler"),
+    "Use a direct Neon connection, not a pooled connection.");
+  assert.equal(migrationUrl.pathname, "/neondb",
+    "Use the isolated Neon branch database neondb.");
+  assert.equal(partnerUrl.pathname, "/neondb");
+  assert.equal(runtimeUrl.pathname, "/neondb");
+  assert.equal(decodeURIComponent(migrationUrl.username), "neondb_owner");
+  assert.equal(decodeURIComponent(partnerUrl.username), "neondb_owner");
+  assert.equal(decodeURIComponent(runtimeUrl.username), "tribes_app");
+
+  const admin = new pg.Pool({ connectionString: migrationDatabaseUrl });
+  const identity = (await admin.query(`
+    SELECT current_database() AS database, current_user, session_user,
+           role_info.rolsuper AS current_user_is_superuser
+    FROM pg_roles role_info WHERE role_info.rolname = current_user
+  `)).rows[0];
+  if (identity?.database !== "neondb" ||
+      identity?.current_user !== "neondb_owner" ||
+      identity?.session_user !== "neondb_owner") {
+    await admin.end();
+    throw new Error("Migration-test URL must connect to neondb as neondb_owner.");
+  }
+  const preexistingRoleState = (await admin.query(`
+    SELECT oid, rolname, rolcanlogin, rolsuper, rolinherit, rolcreaterole,
+           rolcreatedb, rolreplication, rolbypassrls, rolconnlimit, rolvaliduntil
+    FROM pg_roles
+    WHERE rolname = ANY($1::text[])
+    ORDER BY rolname
+  `, [["neondb_owner", "tribes_app"]])).rows;
+
+  let ownerPool;
+  let ownerPoolIsSeparate = false;
+  let ownerOptions = "";
+  let ownerConnectionString = migrationDatabaseUrl;
+  let ownerDatabaseCreateGranted = false;
+  let ownerDatabaseConnectGranted = false;
+  let runtimeDatabaseConnectGranted = false;
+  let runtimePool;
+  const schemas = [];
+  const scopedPools = new Set();
+  const createdRoles = new Set();
+
+  t.after(async () => {
+    const cleanupErrors = [];
+    const attempt = async operation => {
+      try { await operation(); } catch (error) { cleanupErrors.push(error); }
+    };
+    for (const scopedPool of scopedPools) await attempt(() => scopedPool.end());
+    for (const schemaName of schemas) {
+      await attempt(() => admin.query(`DROP SCHEMA IF EXISTS ${quoteIdentifier(schemaName)} CASCADE`));
+    }
+    if (runtimeDatabaseConnectGranted) {
+      await attempt(() => admin.query(`REVOKE CONNECT ON DATABASE ${quoteIdentifier(identity.database)} FROM tribes_app`));
+    }
+    if (ownerDatabaseCreateGranted) {
+      await attempt(() => admin.query(`REVOKE CREATE ON DATABASE ${quoteIdentifier(identity.database)} FROM neondb_owner`));
+    }
+    if (ownerDatabaseConnectGranted) {
+      await attempt(() => admin.query(`REVOKE CONNECT ON DATABASE ${quoteIdentifier(identity.database)} FROM neondb_owner`));
+    }
+    // Only fixture-created roles are dropped, after their owned schemas.
+    for (const roleName of [...createdRoles].reverse()) {
+      await attempt(() => admin.query(`DROP ROLE IF EXISTS ${quoteIdentifier(roleName)}`));
+    }
+    for (const originalRole of preexistingRoleState) {
+      await attempt(async () => {
+        const currentRole = (await admin.query(`
+          SELECT oid, rolname, rolcanlogin, rolsuper, rolinherit, rolcreaterole,
+                 rolcreatedb, rolreplication, rolbypassrls, rolconnlimit, rolvaliduntil
+          FROM pg_roles WHERE rolname = $1
+        `, [originalRole.rolname])).rows[0];
+        assert.deepEqual(currentRole, originalRole,
+          `pre-existing role ${originalRole.rolname} must survive with unchanged attributes`);
+      });
+    }
+    if (ownerPoolIsSeparate) await attempt(() => ownerPool.end());
+    await attempt(() => admin.end());
+    if (cleanupErrors.length) {
+      throw new AggregateError(cleanupErrors, "The migration fixture could not clean up all test-owned resources.");
+    }
+  });
+
+  const hasOwnerRole = (await admin.query(
+    "SELECT 1 FROM pg_roles WHERE rolname = 'neondb_owner'",
+  )).rowCount > 0;
+  if (identity.current_user === "neondb_owner") {
+    ownerPool = admin;
+  } else if (!hasOwnerRole && identity.current_user_is_superuser) {
+    // Minimal local PostgreSQL test principal; Neon always uses its existing
+    // neondb_owner login and does not enter this branch.
+    const password = randomBytes(32).toString("hex");
+    await admin.query(`
+      CREATE ROLE neondb_owner LOGIN CREATEROLE NOSUPERUSER NOBYPASSRLS
+        NOCREATEDB NOREPLICATION NOINHERIT PASSWORD '${password}'
+    `);
+    createdRoles.add("neondb_owner");
+    const ownerUrl = new URL(migrationDatabaseUrl);
+    ownerUrl.username = "neondb_owner";
+    ownerUrl.password = password;
+    ownerConnectionString = ownerUrl.toString();
+    ownerPoolIsSeparate = true;
+    ownerPool = new pg.Pool({ connectionString: ownerConnectionString });
+  } else if (hasOwnerRole && identity.current_user_is_superuser) {
+    // Reuse a local pre-existing role without changing its password or attrs.
+    ownerOptions = "-c role=neondb_owner";
+    ownerPoolIsSeparate = true;
+    ownerPool = new pg.Pool({ connectionString: migrationDatabaseUrl, options: ownerOptions });
+  } else {
+    throw new Error(
+      "Use a migration URL authenticated as neondb_owner; the fixture will not create or alter a pre-existing role.",
+    );
+  }
+
+  const ownerAccess = (await ownerPool.query(`
+    SELECT current_user,
+           has_database_privilege(current_user, current_database(), 'CREATE') AS can_create_schema,
+           has_database_privilege(current_user, current_database(), 'CONNECT') AS can_connect
+  `)).rows[0];
+  assert.equal(ownerAccess.current_user, "neondb_owner",
+    "migrations and their objects must be created by neondb_owner");
+  if (!ownerAccess.can_connect) {
+    await admin.query(`GRANT CONNECT ON DATABASE ${quoteIdentifier(identity.database)} TO neondb_owner`);
+    ownerDatabaseConnectGranted = true;
+  }
+  if (!ownerAccess.can_create_schema) {
+    await admin.query(`GRANT CREATE ON DATABASE ${quoteIdentifier(identity.database)} TO neondb_owner`);
+    ownerDatabaseCreateGranted = true;
+  }
+
+  assert.equal((await admin.query(
+    "SELECT 1 FROM pg_roles WHERE rolname = $1", [PARTNER_CLAIM_HASH_OWNER],
+  )).rowCount, 0,
+  `${PARTNER_CLAIM_HASH_OWNER} must not pre-exist on the disposable migration branch`);
+
+  const runtimeRole = (await admin.query(
+    "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'tribes_app'",
+  )).rows[0];
+  let runtimeConnectionString = process.env.TRIBES_PARTNER_TEST_RUNTIME_DATABASE_URL;
+  if (runtimeRole) {
+    assert.equal(runtimeRole.rolcanlogin, true,
+      "a pre-existing tribes_app must already have LOGIN; the fixture never changes its attrs");
+    if (!runtimeConnectionString) {
+      throw new Error(
+        "Set TRIBES_PARTNER_TEST_RUNTIME_DATABASE_URL to a branch-only URL authenticated as the existing tribes_app role.",
+      );
+    }
+  } else {
+    const password = randomBytes(32).toString("hex");
+    const creator = identity.current_user_is_superuser ? admin : ownerPool;
+    await creator.query(`
+      CREATE ROLE tribes_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE
+        NOREPLICATION NOINHERIT PASSWORD '${password}'
+    `);
+    createdRoles.add("tribes_app");
+    const runtimeUrl = new URL(migrationDatabaseUrl);
+    runtimeUrl.username = "tribes_app";
+    runtimeUrl.password = password;
+    runtimeConnectionString = runtimeUrl.toString();
+  }
+  const runtimeCanConnect = (await ownerPool.query(
+    "SELECT has_database_privilege('tribes_app', current_database(), 'CONNECT') AS allowed",
+  )).rows[0].allowed;
+  if (!runtimeCanConnect) {
+    await ownerPool.query(`GRANT CONNECT ON DATABASE ${quoteIdentifier(identity.database)} TO tribes_app`);
+    runtimeDatabaseConnectGranted = true;
+  }
+
+  runtimePool = new pg.Pool({ connectionString: runtimeConnectionString });
+  scopedPools.add(runtimePool);
+  assert.deepEqual((await runtimePool.query(
+    "SELECT current_user, session_user, current_database() AS database",
+  )).rows[0], {
+    current_user: "tribes_app",
+    session_user: "tribes_app",
+    database: "neondb",
+  }, "runtime assertions use a separate tribes_app login rather than SET ROLE");
+
+  const schema = `owner_migration_test_${randomUUID().replaceAll("-", "")}`;
+  await ownerPool.query(`CREATE SCHEMA ${quoteIdentifier(schema)}`);
+  schemas.push(schema);
+  const schemaOptions = ownerOptions
+    ? `${ownerOptions} -c search_path=${schema}`
+    : `-c search_path=${schema}`;
+  const pool = new pg.Pool({ connectionString: ownerConnectionString, options: schemaOptions });
+  scopedPools.add(pool);
+  return {
+    admin,
+    pool,
+    ownerPool,
+    runtimePool,
+    schema,
+    createdRoles,
+    async createTestRole(roleName, sql) {
+      assert.equal((await admin.query(
+        "SELECT 1 FROM pg_roles WHERE rolname = $1", [roleName],
+      )).rowCount, 0, `test role ${roleName} must be new`);
+      await ownerPool.query(sql);
+      createdRoles.add(roleName);
+    },
+    async createSchemaPool() {
+      const scopedSchema = `owner_migration_test_${randomUUID().replaceAll("-", "")}`;
+      await ownerPool.query(`CREATE SCHEMA ${quoteIdentifier(scopedSchema)}`);
+      schemas.push(scopedSchema);
+      const scopedPool = new pg.Pool({
+        connectionString: ownerConnectionString,
+        options: ownerOptions
+          ? `${ownerOptions} -c search_path=${scopedSchema}`
+          : `-c search_path=${scopedSchema}`,
+      });
+      scopedPools.add(scopedPool);
+      return { pool: scopedPool, schema: scopedSchema };
+    },
+    async dropCreatedRoles(roleNames, cleanupSchema) {
+      for (const roleName of roleNames) {
+        if (roleName === PARTNER_CLAIM_HASH_OWNER) {
+          await ownerPool.query(`REVOKE ALL PRIVILEGES ON SCHEMA ${quoteIdentifier(cleanupSchema)} FROM ${quoteIdentifier(roleName)}`);
+          await ownerPool.query(`REVOKE SELECT, UPDATE ON TABLE ${quoteIdentifier(cleanupSchema)}.partner_event_participant_claim_token_hashes FROM ${quoteIdentifier(roleName)}`);
+          await ownerPool.query(`REVOKE INSERT (token_hash) ON TABLE ${quoteIdentifier(cleanupSchema)}.partner_event_participant_claim_token_hashes FROM ${quoteIdentifier(roleName)}`);
+          await ownerPool.query(`REVOKE EXECUTE ON FUNCTION ${quoteIdentifier(cleanupSchema)}.record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT) FROM ${quoteIdentifier(roleName)}`);
+        }
+      }
+      for (const roleName of [...roleNames].reverse()) {
+        await admin.query(`DROP ROLE IF EXISTS ${quoteIdentifier(roleName)}`);
+        createdRoles.delete(roleName);
+      }
+    },
+  };
+}
+
+async function snapshotClaimHashOwnerState(pool, schema) {
+  const roleResult = await pool.query(
+    "SELECT oid, to_jsonb(role_info) AS role FROM pg_roles role_info WHERE rolname = $1",
+    [PARTNER_CLAIM_HASH_OWNER],
+  );
+  if (roleResult.rowCount === 0) return { role: null, memberships: [], objects: null };
+  const oid = roleResult.rows[0].oid;
+  const memberships = (await pool.query(`
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'granted_role', granted.rolname,
+      'member_role', member.rolname,
+      'grantor', grantor.rolname,
+      'admin_option', membership.admin_option,
+      'inherit_option', membership.inherit_option,
+      'set_option', membership.set_option
+    ) ORDER BY granted.rolname, member.rolname, grantor.rolname), '[]'::jsonb) AS state
+    FROM pg_auth_members membership
+    JOIN pg_roles granted ON granted.oid = membership.roleid
+    JOIN pg_roles member ON member.oid = membership.member
+    JOIN pg_roles grantor ON grantor.oid = membership.grantor
+    WHERE membership.roleid = $1 OR membership.member = $1
+  `, [oid])).rows[0].state;
+  const objects = (await pool.query(`
+    SELECT jsonb_build_object(
+      'schema', (SELECT jsonb_build_object('owner', owner.rolname, 'acl', namespace.nspacl::text)
+                 FROM pg_namespace namespace JOIN pg_roles owner ON owner.oid = namespace.nspowner
+                 WHERE namespace.nspname = $1),
+      'table', (SELECT jsonb_build_object(
+                  'owner', owner.rolname,
+                  'acl', relation.relacl::text,
+                  'column_acls', COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object('column', attribute.attname, 'acl', attribute.attacl::text)
+                                     ORDER BY attribute.attnum)
+                    FROM pg_attribute attribute
+                    WHERE attribute.attrelid = relation.oid AND attribute.attacl IS NOT NULL
+                  ), '[]'::jsonb)
+                )
+                FROM pg_class relation JOIN pg_roles owner ON owner.oid = relation.relowner
+                WHERE relation.oid = to_regclass(format('%I.partner_event_participant_claim_token_hashes', $1))),
+      'function', (SELECT jsonb_build_object('owner', owner.rolname, 'acl', routine.proacl::text)
+                   FROM pg_proc routine JOIN pg_roles owner ON owner.oid = routine.proowner
+                   WHERE routine.pronamespace = to_regnamespace($1)
+                     AND routine.proname = 'record_partner_participant_claim_token_hash'
+                     AND routine.pronargs = 3)
+    ) AS state
+  `, [schema])).rows[0].state;
+  return { role: roleResult.rows[0].role, memberships, objects };
+}
+
+async function claimHashFunctionBasics(pool, schema) {
+  return (await pool.query(`
+    SELECT pg_get_userbyid(routine.proowner) AS function_owner,
+           routine.prosecdef AS security_definer,
+           routine.provolatile = 'v' AS volatile,
+           routine.proconfig @> ARRAY['search_path=pg_catalog']::text[] AS pinned_search_path,
+           EXISTS (
+             SELECT 1 FROM aclexplode(COALESCE(routine.proacl, acldefault('f', routine.proowner))) acl
+             WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+           ) AS public_can_execute
+    FROM pg_proc routine
+    WHERE routine.pronamespace = to_regnamespace($1)
+      AND routine.proname = 'record_partner_participant_claim_token_hash'
+      AND routine.pronargs = 3
+  `, [schema])).rows[0];
+}
+
+integrationTest("migration runner applies multi-statement SQL atomically and skips recorded migrations", async t => {
+  const { pool, schema } = await fixture(t);
+  await pool.query(`CREATE TABLE ${quoteIdentifier(schema)}.schema_migrations (
+    name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await pool.query("INSERT INTO schema_migrations (name) VALUES ('1012_legacy_without_checksum.sql')");
+  const appliedMigration = {
+    name: "9000_runner_probe.sql",
+    sql: `CREATE TABLE migration_runner_probe (value TEXT);
+          DO $$ BEGIN INSERT INTO migration_runner_probe VALUES ('created in DO'); END $$;`,
+  };
+  const checksumMigration = {
+    name: "1013_migration_content_checksums.sql",
+    sql: await readFile(new URL("../migrations/1013_migration_content_checksums.sql", import.meta.url), "utf8"),
+  };
+  const probeMigrations = [appliedMigration, checksumMigration];
+  await runMigrations({ pool, migrations: probeMigrations });
+  assert.equal((await pool.query("SELECT value FROM migration_runner_probe")).rows[0].value, "created in DO");
+  await pool.query("UPDATE migration_runner_probe SET value = 'preserve on re-run'");
+  await runMigrations({ pool, migrations: probeMigrations });
+  assert.equal((await pool.query("SELECT value FROM migration_runner_probe")).rows[0].value, "preserve on re-run");
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS count FROM ${quoteIdentifier(schema)}.schema_migrations WHERE name = $1`,
+    [appliedMigration.name])).rows[0].count, 1);
+  const checksums = (await pool.query(
+    `SELECT name, checksum FROM ${quoteIdentifier(schema)}.schema_migrations
+     WHERE name = ANY($1::text[]) ORDER BY name`,
+     [["1012_legacy_without_checksum.sql", appliedMigration.name, checksumMigration.name]])).rows;
+  assert.equal(checksums.find(row => row.name === "1012_legacy_without_checksum.sql").checksum, null,
+    "unknown historical SQL is not falsely attested with a checksum");
+  assert.equal(checksums.find(row => row.name === appliedMigration.name).checksum,
+    createHash("sha256").update(appliedMigration.sql).digest("hex"),
+  "migrations executed during this run are backfilled only after their exact SQL is known");
+  assert.equal(checksums.find(row => row.name === checksumMigration.name).checksum,
+    createHash("sha256").update(checksumMigration.sql).digest("hex"));
+
+  const postCutoverMigration = {
+    name: "1014_runner_probe.sql",
+    sql: "CREATE TABLE post_checksum_migration_probe (value INTEGER);",
+  };
+  await runMigrations({ pool, migrations: [checksumMigration, postCutoverMigration] });
+  const postCutoverChecksum = createHash("sha256").update(postCutoverMigration.sql).digest("hex");
+  await pool.query(
+    `UPDATE ${quoteIdentifier(schema)}.schema_migrations SET checksum = NULL WHERE name = $1`,
+    [postCutoverMigration.name]);
+  await assert.rejects(
+    runMigrations({ pool, migrations: [postCutoverMigration] }), /missing its required content checksum/,
+    "post-1013 migrations cannot be accepted without their required checksum",
+  );
+  await pool.query(
+    `UPDATE ${quoteIdentifier(schema)}.schema_migrations SET checksum = $2 WHERE name = $1`,
+    [postCutoverMigration.name, "a".repeat(64)]);
+  await assert.rejects(
+    runMigrations({ pool, migrations: [postCutoverMigration] }), /changed after application/,
+    "post-1013 migrations reject a divergent checksum",
+  );
+  await pool.query(
+    `UPDATE ${quoteIdentifier(schema)}.schema_migrations SET checksum = $2 WHERE name = $1`,
+    [postCutoverMigration.name, postCutoverChecksum]);
+
+  const checksumConstraint = (await pool.query(
+    `SELECT conname FROM pg_constraint
+     WHERE conrelid = to_regclass($1) AND contype = 'c'
+       AND pg_get_constraintdef(oid) LIKE '%checksum%' LIMIT 1`,
+    [`${quoteIdentifier(schema)}.schema_migrations`])).rows[0].conname;
+  await pool.query(`ALTER TABLE ${quoteIdentifier(schema)}.schema_migrations DROP CONSTRAINT ${quoteIdentifier(checksumConstraint)}`);
+  await pool.query(
+    `UPDATE ${quoteIdentifier(schema)}.schema_migrations SET checksum = 'invalid' WHERE name = $1`,
+    [postCutoverMigration.name]);
+  await assert.rejects(
+    runMigrations({ pool, migrations: [postCutoverMigration] }), /invalid content checksum/,
+    "malformed checksums in a legacy ledger without the CHECK constraint are rejected",
+  );
+
+  await assert.rejects(runMigrations({ pool, migrations: [{
+    ...appliedMigration, sql: `${appliedMigration.sql}\n-- changed after application`,
+  }] }), /changed after application/);
+  assert.equal((await pool.query("SELECT value FROM migration_runner_probe")).rows[0].value, "preserve on re-run",
+    "changed content is rejected before it can execute");
+
+  const failedMigration = {
+    name: "9001_runner_failure.sql",
+    sql: `CREATE TABLE migration_runner_rollback_probe (id INTEGER);
+          DO $$ BEGIN RAISE EXCEPTION 'intentional migration failure'; END $$;`,
+  };
+  await assert.rejects(runMigrations({ pool, migrations: [failedMigration] }), /intentional migration failure/);
+  assert.equal((await pool.query("SELECT to_regclass('migration_runner_rollback_probe') AS relation")).rows[0].relation, null,
+    "DDL earlier in the failed file is rolled back");
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS count FROM ${quoteIdentifier(schema)}.schema_migrations WHERE name = $1`,
+    [failedMigration.name])).rows[0].count, 0,
+    "a failed SQL file must never be recorded as applied");
+});
+
+integrationTest("concurrent migration runners serialize across the 1013 checksum transition", async t => {
+  const { pool, schema } = await fixture(t);
+  await pool.query(`CREATE TABLE ${quoteIdentifier(schema)}.schema_migrations (
+    name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS count FROM information_schema.columns
+     WHERE table_schema = $1 AND table_name = 'schema_migrations' AND column_name = 'checksum'`,
+    [schema])).rows[0].count, 0, "both runner instances start before the checksum column exists");
+
+  const checksumMigration = {
+    name: "1013_migration_content_checksums.sql",
+    sql: await readFile(new URL("../migrations/1013_migration_content_checksums.sql", import.meta.url), "utf8"),
+  };
+  const runnerPoolA = new pg.Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
+  const runnerPoolB = new pg.Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
+  t.after(async () => { await runnerPoolA.end(); await runnerPoolB.end(); });
+
+  let connected = 0;
+  let releaseConnections;
+  const connectionsReady = new Promise(resolve => { releaseConnections = resolve; });
+  let signalRunnerBSetup;
+  const runnerBSetupCommitted = new Promise(resolve => { signalRunnerBSetup = resolve; });
+  let signalRunnerBObservedMissing;
+  const runnerBObservedMissing = new Promise(resolve => { signalRunnerBObservedMissing = resolve; });
+  let signalMigrationSqlStarted;
+  const migrationSqlStarted = new Promise(resolve => { signalMigrationSqlStarted = resolve; });
+
+  function synchronizedPool(rawPool, runner) {
+    return {
+      async connect() {
+        const client = await rawPool.connect();
+        connected += 1;
+        if (connected === 2) releaseConnections();
+        await connectionsReady;
+
+        let setupTableCreated = false;
+        let checksumMigrationStarted = false;
+        const wrapped = {
+          async query(queryText, values) {
+            const result = await client.query(queryText, values);
+            if (queryText.includes("CREATE TABLE IF NOT EXISTS") && queryText.includes("schema_migrations")) {
+              setupTableCreated = true;
+            }
+            if (runner === "A" && queryText === checksumMigration.sql) {
+              checksumMigrationStarted = true;
+              signalMigrationSqlStarted();
+              await runnerBObservedMissing;
+            }
+            if (queryText === "COMMIT" && setupTableCreated && !checksumMigrationStarted) {
+              setupTableCreated = false;
+              if (runner === "A") {
+                await runnerBSetupCommitted;
+              } else {
+                signalRunnerBSetup();
+                await migrationSqlStarted;
+                const observed = await runnerPoolB.query(
+                  `SELECT EXISTS (
+                     SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = $1 AND table_name = 'schema_migrations' AND column_name = 'checksum'
+                   ) AS present`, [schema]);
+                assert.equal(observed.rows[0].present, false,
+                  "runner B observes the pre-commit schema while runner A holds the migration lock");
+                signalRunnerBObservedMissing();
+              }
+            }
+            return result;
+          },
+          release() { client.release(); },
+        };
+        return wrapped;
+      },
+    };
+  }
+
+  const [runA, runB] = await Promise.all([
+    runMigrations({ pool: synchronizedPool(runnerPoolA, "A"), migrations: [checksumMigration] }),
+    runMigrations({ pool: synchronizedPool(runnerPoolB, "B"), migrations: [checksumMigration] }),
+  ]);
+  assert.equal(runA.checksumsEnabled, true);
+  assert.equal(runB.checksumsEnabled, true);
+  assert.equal(runA.applied.length + runB.applied.length, 1, "only one runner applies migration 1013");
+  const ledgerRows = await pool.query(
+    `SELECT name, checksum FROM ${quoteIdentifier(schema)}.schema_migrations WHERE name = $1`,
+    [checksumMigration.name]);
+  assert.equal(ledgerRows.rowCount, 1, "migration 1013 has one ledger row");
+  assert.equal(ledgerRows.rows[0].checksum, createHash("sha256").update(checksumMigration.sql).digest("hex"));
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS count FROM information_schema.columns
+     WHERE table_schema = $1 AND table_name = 'schema_migrations' AND column_name = 'checksum'`,
+    [schema])).rows[0].count, 1);
+});
+
+migrationIntegrationTest("1014 transfers function ownership through the Neon membership and 1015 applies runtime least-privilege grants", async t => {
+  const fixtureData = await neonCompatibleMigrationFixture(t);
+  const { admin, pool, ownerPool, runtimePool, schema, createSchemaPool } = fixtureData;
+  const migration = {
+    name: "1014_partner_claim_hash_function_owner.sql",
+    sql: await readFile(new URL("1014_partner_claim_hash_function_owner.sql", migrations), "utf8"),
+  };
+  const historicalChecksum = "fb9cc1f0d0db33f281e58ccae3aeb1ec17621db965f55ef11ef5367d0bed5e47";
+  const before1014 = await readMigrationEntriesThrough("1013_migration_content_checksums.sql");
+
+  const historical = await createSchemaPool();
+  await runMigrations({ pool: historical.pool, migrations: before1014 });
+  await historical.pool.query(
+    "INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)",
+    [migration.name, historicalChecksum]);
+  const historicalLedgerBefore = (await historical.pool.query(
+    "SELECT name, checksum, applied_at FROM schema_migrations ORDER BY name")).rows;
+  const historicalRerun = await runMigrations({ pool: historical.pool, migrations: [migration] });
+  assert.deepEqual(historicalRerun.applied, [], "the exact historical digest is recognized only on an existing ledger row");
+  assert.deepEqual((await historical.pool.query(
+    "SELECT name, checksum, applied_at FROM schema_migrations ORDER BY name")).rows, historicalLedgerBefore,
+  "the runner preserves all historical ledger rows and checksums");
+  assert.equal((await admin.query("SELECT count(*)::int AS count FROM pg_roles WHERE rolname = $1", [PARTNER_CLAIM_HASH_OWNER])).rows[0].count, 0,
+    "recognizing an already-recorded historical checksum does not run or create the owner role");
+
+  const divergent = await createSchemaPool();
+  await divergent.pool.query(`CREATE TABLE schema_migrations (
+    name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, checksum TEXT
+  )`);
+  await divergent.pool.query(
+    "INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2), ($3, $4)",
+    [migration.name, "a".repeat(64), "1014_other_migration.sql", historicalChecksum]);
+  const divergentLedgerBefore = (await divergent.pool.query(
+    "SELECT name, checksum, applied_at FROM schema_migrations ORDER BY name")).rows;
+  await assert.rejects(runMigrations({ pool: divergent.pool, migrations: [migration] }), /changed after application/,
+    "an unknown or divergent digest for the 1014 file is rejected");
+  await assert.rejects(runMigrations({ pool: divergent.pool, migrations: [{
+    name: "1014_other_migration.sql", sql: "SELECT 1;",
+  }] }), /changed after application/,
+  "the 1014 historical digest is not accepted for a different migration name");
+  assert.deepEqual((await divergent.pool.query(
+    "SELECT name, checksum, applied_at FROM schema_migrations ORDER BY name")).rows, divergentLedgerBefore,
+  "checksum rejection leaves the ledger unchanged");
+
+  await runMigrations({ pool, migrations: before1014 });
+  const table = `${quoteIdentifier(schema)}.partner_event_participant_claim_token_hashes`;
+  const routine = `${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT)`;
+  const membershipParent = `claim_hash_parent_${randomUUID().replaceAll("-", "")}`;
+  const membershipMember = `claim_hash_member_${randomUUID().replaceAll("-", "")}`;
+  await fixtureData.createTestRole(PARTNER_CLAIM_HASH_OWNER,
+    `CREATE ROLE ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT`);
+  await fixtureData.createTestRole(membershipParent,
+    `CREATE ROLE ${quoteIdentifier(membershipParent)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT`);
+  await fixtureData.createTestRole(membershipMember,
+    `CREATE ROLE ${quoteIdentifier(membershipMember)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT`);
+  // Both extra edges can be created by neondb_owner using its automatic ADMIN
+  // option on the newly-created target role; neither needs superuser attributes.
+  await ownerPool.query(`GRANT ${quoteIdentifier(membershipParent)} TO ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} WITH ADMIN OPTION`);
+  await ownerPool.query(`GRANT ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} TO ${quoteIdentifier(membershipMember)} WITH ADMIN OPTION`);
+  await ownerPool.query(`GRANT ALL PRIVILEGES ON SCHEMA ${quoteIdentifier(schema)} TO ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} WITH GRANT OPTION`);
+  await ownerPool.query(`GRANT SELECT, UPDATE ON TABLE ${table} TO ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} WITH GRANT OPTION`);
+  await ownerPool.query(`GRANT INSERT (token_hash) ON TABLE ${table} TO ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} WITH GRANT OPTION`);
+  await ownerPool.query(`GRANT EXECUTE ON FUNCTION ${routine} TO ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} WITH GRANT OPTION`);
+
+  const collisionBefore = await snapshotClaimHashOwnerState(admin, schema);
+  const ledgerBeforeCollision = (await pool.query(
+    "SELECT name, checksum, applied_at FROM schema_migrations ORDER BY name")).rows;
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM schema_migrations WHERE name = $1", [migration.name])).rows[0].count, 0,
+    "the collision attempt is a pending migration, not an already-recorded row");
+  await assert.rejects(runMigrations({ pool, migrations: [migration] }),
+    /Role tribes_partner_claim_hash_owner may have only the automatic neondb_owner ADMIN TRUE \/ SET FALSE \/ INHERIT FALSE membership/);
+  assert.deepEqual(await snapshotClaimHashOwnerState(admin, schema), collisionBefore,
+    "the role attributes, memberships, object ACLs, and ownership state remain fully equivalent");
+  assert.equal(String((await admin.query("SELECT oid FROM pg_roles WHERE rolname = $1", [PARTNER_CLAIM_HASH_OWNER])).rows[0].oid),
+    String(collisionBefore.role.oid), "the existing role was neither dropped nor recreated");
+  assert.deepEqual((await pool.query(
+    "SELECT name, checksum, applied_at FROM schema_migrations ORDER BY name")).rows, ledgerBeforeCollision,
+  "a failed collision attempt does not add or update ledger rows");
+  await fixtureData.dropCreatedRoles([
+    PARTNER_CLAIM_HASH_OWNER, membershipParent, membershipMember,
+  ], schema);
+
+  // The target role was absent at fixture start. Track the pending object
+  // before migrations so cleanup covers a commit whose acknowledgement fails.
+  fixtureData.createdRoles.add(PARTNER_CLAIM_HASH_OWNER);
+  const [concurrentA, concurrentB] = await Promise.all([
+    runMigrations({ pool, migrations: [migration] }),
+    runMigrations({ pool, migrations: [migration] }),
+  ]);
+  assert.equal(concurrentA.applied.length + concurrentB.applied.length, 1,
+    "concurrent neondb_owner runners verify and record migration 1014 exactly once");
+  const newChecksum = createHash("sha256").update(migration.sql).digest("hex");
+  assert.notEqual(newChecksum, historicalChecksum, "the corrected file has its own content digest");
+  assert.equal((await pool.query("SELECT checksum FROM schema_migrations WHERE name = $1", [migration.name])).rows[0].checksum,
+    newChecksum, "a clean install records the corrected migration's exact SHA-256");
+  assert.deepEqual((await runMigrations({ pool, migrations: [migration] })).applied, [],
+    "re-execution skips the correctly recorded migration");
+
+  const ownerMemberships = (await admin.query(`
+    SELECT granted.rolname AS granted_role, member.rolname AS member_role,
+           membership.admin_option, membership.set_option, membership.inherit_option
+    FROM pg_auth_members membership
+    JOIN pg_roles granted ON granted.oid = membership.roleid
+    JOIN pg_roles member ON member.oid = membership.member
+    WHERE membership.roleid = (SELECT oid FROM pg_roles WHERE rolname = $1)
+       OR membership.member = (SELECT oid FROM pg_roles WHERE rolname = $1)
+    ORDER BY granted.rolname, member.rolname
+  `, [PARTNER_CLAIM_HASH_OWNER])).rows;
+  assert.deepEqual(ownerMemberships, [{
+    granted_role: PARTNER_CLAIM_HASH_OWNER,
+    member_role: "neondb_owner",
+    admin_option: true,
+    set_option: false,
+    inherit_option: false,
+  }], "1014 preserves only PostgreSQL's automatic administrative membership");
+  const expected = await assertPartnerParticipantSecretFunction(pool, schema, { requireRuntimeExecute: false });
+  assert.equal(expected.function_owner, PARTNER_CLAIM_HASH_OWNER);
+  assert.equal(expected.owner_has_only_required_privileges, true);
+  assert.equal(expected.isolated_function_owner, true);
+  assert.equal(expected.runtime_isolated_from_owner, true);
+  assert.equal((await admin.query("SELECT has_function_privilege('tribes_app', $1, 'EXECUTE') AS allowed", [routine])).rows[0].allowed, true,
+    "1011/1012 grant EXECUTE while neondb_owner still owns the function");
+
+  await admin.query(`GRANT ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} TO tribes_app
+    WITH ADMIN FALSE, INHERIT FALSE, SET FALSE`);
+  await assert.rejects(
+    assertPartnerParticipantSecretFunction(pool, schema, { requireRuntimeExecute: false }),
+    /function owner must have no memberships or only neondb_owner ADMIN TRUE \/ SET FALSE \/ INHERIT FALSE; tribes_app must not be a member/,
+    "the validator rejects both an extra owner-role membership and tribes_app membership",
+  );
+  await admin.query(`REVOKE ${quoteIdentifier(PARTNER_CLAIM_HASH_OWNER)} FROM tribes_app`);
+  await assertPartnerParticipantSecretFunction(pool, schema, { requireRuntimeExecute: false });
+
+  await ownerPool.query(`GRANT USAGE ON SCHEMA ${quoteIdentifier(schema)} TO tribes_app`);
+  const runtime = await runtimePool.connect();
+  try {
+    await runtime.query("BEGIN");
+    assert.equal((await runtime.query("SELECT current_user, session_user")).rows[0].current_user, "tribes_app");
+    await assert.rejects(runtime.query(`SELECT * FROM ${table}`), /permission denied/,
+      "runtime cannot read the tombstone table directly");
+    await runtime.query("ROLLBACK");
+
+    await runtime.query("BEGIN");
+    const tokenHash = createHash("sha256").update(randomBytes(32)).digest("hex");
+    assert.equal((await runtime.query(`SELECT ${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash($1, NULL, 1) AS inserted`, [tokenHash])).rows[0].inserted, true,
+      "runtime can execute the SECURITY DEFINER function");
+    const runtimeAccess = (await runtime.query(`
+      SELECT has_table_privilege(current_user, $1, 'SELECT') AS can_select,
+             has_table_privilege(current_user, $1, 'INSERT') AS can_insert,
+             pg_has_role(current_user, $2, 'MEMBER') AS owner_membership
+    `, [`${quoteIdentifier(schema)}.partner_event_participant_claim_token_hashes`, PARTNER_CLAIM_HASH_OWNER])).rows[0];
+    assert.equal(runtimeAccess.can_select, false);
+    assert.equal(runtimeAccess.can_insert, false);
+    assert.equal(runtimeAccess.owner_membership, false);
+    await runtime.query("ROLLBACK");
+  } catch (error) {
+    await runtime.query("ROLLBACK").catch(() => {});
+      throw error;
+  } finally {
+    runtime.release();
+  }
+
+  const runtimeGrantsMigration = {
+    name: "1015_partner_runtime_grants.sql",
+    sql: await readFile(new URL("1015_partner_runtime_grants.sql", migrations), "utf8"),
+  };
+  await runMigrations({ pool, migrations: [runtimeGrantsMigration] });
+  await pool.query(runtimeGrantsMigration.sql);
+  const runtimeGrants = (await pool.query(`
+    SELECT
+      has_table_privilege('tribes_app', to_regclass(format('%I.partner_event_participant_claim_token_hashes', $1::text)), 'SELECT') AS hash_table_select,
+      has_column_privilege('tribes_app', to_regclass(format('%I.partner_event_participant_claim_token_hashes', $1::text)), 'token_hash', 'SELECT') AS hash_column_select,
+      has_table_privilege('tribes_app', to_regclass(format('%I.schema_migrations', $1::text)), 'SELECT') AS ledger_select,
+      has_function_privilege('tribes_app', routine.oid, 'EXECUTE') AS claim_function_execute,
+      EXISTS (
+        SELECT 1 FROM aclexplode(COALESCE(routine.proacl, acldefault('f', routine.proowner))) acl
+        WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+      ) AS claim_function_public_execute,
+      has_table_privilege('tribes_app', 'partner_rate_limits', 'SELECT') AS rate_limit_table_select,
+      has_column_privilege('tribes_app', 'partner_rate_limits', 'window_start', 'SELECT') AS rate_window_select,
+      has_column_privilege('tribes_app', 'partner_rate_limits', 'application_id', 'SELECT') AS rate_application_select,
+      has_table_privilege('tribes_app', 'partner_audit_logs', 'SELECT') AS audit_table_select,
+      has_column_privilege('tribes_app', 'partner_audit_logs', 'resource_id', 'SELECT') AS audit_resource_select,
+      has_column_privilege('tribes_app', 'partner_audit_logs', 'credential_id', 'SELECT') AS audit_credential_select,
+      has_table_privilege('tribes_app', 'partner_event_participant_audit_aggregates', 'SELECT') AS aggregate_table_select,
+      has_column_privilege('tribes_app', 'partner_event_participant_audit_aggregates', 'occurrence_count', 'SELECT') AS aggregate_count_select,
+      has_column_privilege('tribes_app', 'partner_event_participant_audit_aggregates', 'partner_id', 'SELECT') AS aggregate_partner_select,
+      has_table_privilege('tribes_app', 'partner_participant_retention_runs', 'SELECT') AS retention_table_select,
+      has_column_privilege('tribes_app', 'partner_participant_retention_runs', 'completed_at', 'SELECT') AS retention_completed_select,
+      has_column_privilege('tribes_app', 'partner_participant_retention_runs', 'id', 'SELECT') AS retention_id_select,
+      has_table_privilege('tribes_app', 'partners', 'SELECT') AS partner_table_select,
+      has_table_privilege('tribes_app', 'partners', 'INSERT') AS partner_table_insert,
+      has_table_privilege('tribes_app', 'partners', 'UPDATE') AS partner_table_update,
+      has_table_privilege('tribes_app', 'partners', 'DELETE') AS partner_table_delete,
+      has_sequence_privilege('tribes_app', to_regclass(format('%I.email_queue_id_seq', $1)), 'USAGE') AS email_sequence_usage,
+      has_sequence_privilege('tribes_app', to_regclass(format('%I.email_queue_id_seq', $1)), 'SELECT') AS email_sequence_select
+    FROM pg_proc routine
+    WHERE routine.pronamespace = to_regnamespace($1)
+      AND routine.proname = 'record_partner_participant_claim_token_hash'
+      AND routine.pronargs = 3
+  `, [schema])).rows[0];
+  assert.deepEqual(runtimeGrants, {
+    hash_table_select: false,
+    hash_column_select: false,
+    ledger_select: false,
+    claim_function_execute: true,
+    claim_function_public_execute: false,
+    rate_limit_table_select: false,
+    rate_window_select: true,
+    rate_application_select: true,
+    audit_table_select: false,
+    audit_resource_select: true,
+    audit_credential_select: false,
+    aggregate_table_select: false,
+    aggregate_count_select: true,
+    aggregate_partner_select: false,
+    retention_table_select: false,
+    retention_completed_select: true,
+    retention_id_select: false,
+    partner_table_select: true,
+    partner_table_insert: true,
+    partner_table_update: true,
+    partner_table_delete: false,
+    email_sequence_usage: true,
+    email_sequence_select: false,
+  });
+
+  const tribesApp = await runtimePool.connect();
+  try {
+    assert.deepEqual((await tribesApp.query("SELECT current_user, session_user")).rows[0], {
+      current_user: "tribes_app",
+      session_user: "tribes_app",
+    });
+    await assert.rejects(tribesApp.query(`SELECT * FROM ${table}`), /permission denied/,
+      "tribes_app cannot read the tombstone table directly");
+
+    await tribesApp.query("BEGIN");
+    const tokenHash = createHash("sha256").update(randomBytes(32)).digest("hex");
+    assert.equal((await tribesApp.query(
+      `SELECT ${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash($1, NULL, 1) AS inserted`,
+      [tokenHash])).rows[0].inserted, true,
+    "tribes_app can execute the SECURITY DEFINER function");
+    assert.equal((await tribesApp.query(
+      `SELECT ${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash($1, NULL, 1) AS inserted`,
+      [tokenHash])).rows[0].inserted, false,
+    "the function preserves insert-once semantics");
+    await assert.rejects(
+      tribesApp.query(`SELECT name FROM ${quoteIdentifier(schema)}.schema_migrations LIMIT 1`),
+      /permission denied/,
+      "tribes_app cannot read the migration ledger",
+    );
+    await tribesApp.query("ROLLBACK");
+  } catch (error) {
+    await tribesApp.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    tribesApp.release();
+  }
+});
+
 runtimeRoleIntegrationTest("runtime tombstone access is non-owner INSERT-only and not enumerable", async t => {
   assert.equal(new URL(databaseUrl).pathname, "/tribes_partner_test", "Use exclusivamente o banco isolado tribes_partner_test.");
   const pool = new pg.Pool({ connectionString: databaseUrl });
   t.after(() => pool.end());
+  const runtimePool = new pg.Pool({ connectionString: runtimeDatabaseUrl });
+  t.after(() => runtimePool.end());
+  const targets = await assertMatchingDatabaseTargets(runtimePool, pool);
+  await assertAppliedMigrationsVisible(pool, targets.runtime.schema, ["1012_repair_partner_claim_hash_function.sql"]);
+  await assert.rejects(
+    runtimePool.query(`SELECT name FROM ${quoteIdentifier(targets.runtime.schema)}.schema_migrations LIMIT 1`),
+    /permission denied/,
+    "the runtime role has no SELECT access to schema_migrations after startup",
+  );
+  const checksumRecord = (await pool.query(
+    `SELECT checksum FROM ${quoteIdentifier(targets.runtime.schema)}.schema_migrations
+     WHERE name = '1013_migration_content_checksums.sql'`)).rows[0];
+  assert.match(checksumRecord?.checksum ?? "", /^[a-f0-9]{64}$/,
+    "the backend runner records the exact content hash for newly applied migrations");
+  const functionContract = await assertPartnerParticipantSecretFunction(runtimePool, targets.runtime.schema);
+  assert.equal(functionContract.security_definer, true);
+  assert.equal(functionContract.public_can_execute, false);
+
+  const runtimeClient = await runtimePool.connect();
+  try {
+    await runtimeClient.query("BEGIN");
+    const tokenHash = createHash("sha256").update(randomBytes(32)).digest("hex");
+    assert.equal((await runtimeClient.query(
+      "SELECT record_partner_participant_claim_token_hash($1, NULL, 1) AS inserted", [tokenHash])).rows[0].inserted, true);
+    assert.equal((await runtimeClient.query(
+      "SELECT record_partner_participant_claim_token_hash($1, NULL, 1) AS inserted", [tokenHash])).rows[0].inserted, false,
+    "the configured runtime user can call the function and gets its idempotent result");
+    await runtimeClient.query("ROLLBACK");
+  } catch (error) {
+    await runtimeClient.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    runtimeClient.release();
+  }
+
   const access = (await pool.query(`
     SELECT runtime_role.rolsuper,
            runtime_role.rolbypassrls,
@@ -92,7 +903,10 @@ runtimeRoleIntegrationTest("runtime tombstone access is non-owner INSERT-only an
 integrationTest("foundation migration preserves existing social records and supports clean installation", async t => {
   const { pool } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql")).sort();
-  for (const file of files.filter(name => !partnerMigrationFiles.includes(name))) await pool.query(await readFile(new URL(file, migrations), "utf8"));
+  for (const file of files.filter(name => !partnerMigrationFiles.includes(name) &&
+    name !== "1014_partner_claim_hash_function_owner.sql" && name !== "1015_partner_runtime_grants.sql")) {
+    await pool.query(await readFile(new URL(file, migrations), "utf8"));
+  }
   const user = (await pool.query("INSERT INTO users (display_name, email, password_hash) VALUES ('Existing user', 'existing@example.test', 'preserved-hash') RETURNING *")).rows[0];
   const tribe = (await pool.query("INSERT INTO tribes (name, description, category, format, city, created_by, moderator_id) VALUES ('Existing tribe', 'Existing community', 'Games', 'Online', 'Belo Horizonte', $1, $1) RETURNING *", [user.id])).rows[0];
   await pool.query("INSERT INTO tribe_memberships (tribe_id, user_id) VALUES ($1, $2)", [tribe.id, user.id]);
@@ -101,17 +915,22 @@ integrationTest("foundation migration preserves existing social records and supp
   assert.deepEqual((await pool.query("SELECT * FROM users WHERE id = $1", [user.id])).rows[0], user);
   assert.deepEqual((await pool.query("SELECT * FROM tribes WHERE id = $1", [tribe.id])).rows[0], tribe);
   assert.deepEqual((await pool.query("SELECT row_to_json(m) AS data FROM tribe_memberships m")).rows, before);
+  await pool.query("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)");
   for (const file of resourceMigrationFiles) await pool.query(await readFile(new URL(file, migrations), "utf8"));
   assert.equal((await pool.query("SELECT count(*)::int AS count FROM partner_events")).rows[0].count, 0);
   const clean = await fixture(t);
-  for (const file of files) await clean.pool.query(await readFile(new URL(file, migrations), "utf8"));
+  await clean.pool.query(`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+  for (const file of files.filter(name => name !== "1014_partner_claim_hash_function_owner.sql" &&
+    name !== "1015_partner_runtime_grants.sql")) {
+    await clean.pool.query(await readFile(new URL(file, migrations), "utf8"));
+  }
   assert.equal((await clean.pool.query("SELECT count(*)::int AS count FROM users")).rows[0].count, 0);
 });
 
 integrationTest("consent migration refuses to bless a legacy social link without moderator evidence", async t => {
   const { pool } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql") &&
-    !["1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql"].includes(name)).sort();
+    !["1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql"].includes(name)).sort();
   for (const file of files) await pool.query(await readFile(new URL(file, migrations), "utf8"));
   const user = (await pool.query(
     "INSERT INTO users (display_name, email, password_hash) VALUES ('Legacy moderator', 'legacy-link@example.test', 'test-only') RETURNING id")).rows[0];
@@ -136,7 +955,7 @@ integrationTest("consent migration refuses to bless a legacy social link without
 integrationTest("migrations 1009/1010 upgrade populated participant data and roll back atomically", async t => {
   const { pool } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql") &&
-    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql"].includes(name)).sort();
+    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql"].includes(name)).sort();
   for (const file of files) await pool.query(await readFile(new URL(file, migrations), "utf8"));
 
   const marker = randomUUID();
@@ -291,9 +1110,9 @@ integrationTest("migrations 1009/1010 upgrade populated participant data and rol
 });
 
 integrationTest("1011 repairs a populated database that recorded the strict 1009 preview-hash constraint", async t => {
-  const { pool } = await fixture(t);
+  const { pool, schema } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql") &&
-    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql"].includes(name)).sort();
+    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql"].includes(name)).sort();
   for (const file of files) await pool.query(await readFile(new URL(file, migrations), "utf8"));
 
   const marker = randomUUID();
@@ -395,14 +1214,29 @@ integrationTest("1011 repairs a populated database that recorded the strict 1009
      WHERE table_schema = current_schema() AND table_name = 'partner_event_participant_previews'
        AND column_name = 'claim_token_hash'`)).rows[0].is_nullable, "YES");
   assert.equal((await pool.query(
-    `SELECT count(*)::int AS count
+     `SELECT count(*)::int AS count
      FROM pg_class table_info
      CROSS JOIN LATERAL aclexplode(COALESCE(
        table_info.relacl, acldefault('r', table_info.relowner)
      )) acl
      WHERE table_info.oid = 'partner_event_participant_claim_token_hashes'::regclass
        AND acl.grantee = 0`)).rows[0].count, 0,
-  "the forward migration removes direct tombstone-table privileges from PUBLIC");
+    "the forward migration removes direct tombstone-table privileges from PUBLIC");
+
+  const after1011 = (await readMigrationEntriesThrough("1013_migration_content_checksums.sql"))
+    .filter(migration => migration.name >= "1012_repair_partner_claim_hash_function.sql");
+  await runMigrations({ pool, migrations: after1011 });
+  const claimFunction = await claimHashFunctionBasics(pool, schema);
+  assert.equal(claimFunction.function_owner, (await pool.query("SELECT current_user")).rows[0].current_user);
+  assert.equal(claimFunction.security_definer, true, "1011 creates a SECURITY DEFINER claim-hash function");
+  assert.equal(claimFunction.volatile, true);
+  assert.equal(claimFunction.pinned_search_path, true);
+  assert.equal(claimFunction.public_can_execute, false);
+  const probeHash = createHash("sha256").update(randomBytes(32)).digest("hex");
+  const claimFunctionName = `${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash`;
+  assert.equal((await pool.query(`SELECT ${claimFunctionName}($1, NULL, 3) AS inserted`, [probeHash])).rows[0].inserted, true);
+  assert.equal((await pool.query(`SELECT ${claimFunctionName}($1, NULL, 3) AS inserted`, [probeHash])).rows[0].inserted, false,
+    "the SECURITY DEFINER function preserves insert-once tombstone behavior");
 
   // Running the incremental migration again has the same outcome.
   await pool.query(migrationSql);
@@ -429,6 +1263,63 @@ integrationTest("1011 repairs a populated database that recorded the strict 1009
     { code: "23514" },
     "an unconsumed preview must still retain its participant secret hash",
   );
+});
+
+integrationTest("1012 repairs a missing claim-hash function without replaying 1011 or changing its data and constraints", async t => {
+  const { pool, schema } = await fixture(t);
+  const through1011 = await readMigrationEntriesThrough("1011_partner_preview_secret_nullability.sql");
+  await runMigrations({ pool, migrations: through1011 });
+
+  const constraintsBefore = (await pool.query(`
+    SELECT conname, pg_get_constraintdef(oid) AS definition
+    FROM pg_constraint
+    WHERE conrelid = to_regclass($1)
+      AND conname IN ('partner_participant_preview_secret_hash_check', 'partner_participant_preview_secret_hash_required_check')
+    ORDER BY conname
+  `, [`${quoteIdentifier(schema)}.partner_event_participant_previews`])).rows;
+  assert.equal(constraintsBefore.length, 2);
+
+  const preservedHash = createHash("sha256").update(randomBytes(32)).digest("hex");
+  await pool.query(
+    `INSERT INTO partner_event_participant_claim_token_hashes (token_hash, participant_id, secret_version)
+     VALUES ($1, NULL, 1)`, [preservedHash]);
+  await pool.query(`DROP FUNCTION ${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT)`);
+  assert.equal((await pool.query(
+    "SELECT count(*)::int AS count FROM pg_proc WHERE proname = 'record_partner_participant_claim_token_hash' AND pronamespace = to_regnamespace($1)",
+    [schema])).rows[0].count, 0);
+  assert.equal((await pool.query(
+    "SELECT count(*)::int AS count FROM schema_migrations WHERE name = '1011_partner_preview_secret_nullability.sql'")).rows[0].count, 1,
+  "the fixture models a database whose 1011 ledger row already exists");
+
+  const repair = await readFile(new URL("1012_repair_partner_claim_hash_function.sql", migrations), "utf8");
+  await runMigrations({ pool, migrations: [{ name: "1012_repair_partner_claim_hash_function.sql", sql: repair }] });
+  const after1012 = (await readMigrationEntriesThrough("1013_migration_content_checksums.sql"))
+    .filter(migration => migration.name >= "1013_migration_content_checksums.sql");
+  await runMigrations({ pool, migrations: after1012 });
+  await assertAppliedMigrationsVisible(pool, schema, [
+    "1011_partner_preview_secret_nullability.sql",
+    "1012_repair_partner_claim_hash_function.sql",
+  ]);
+  const repairedContract = await claimHashFunctionBasics(pool, schema);
+  assert.equal(repairedContract.security_definer, true);
+  assert.equal(repairedContract.function_owner, (await pool.query("SELECT current_user")).rows[0].current_user);
+  assert.equal(repairedContract.public_can_execute, false);
+
+  const constraintsAfter = (await pool.query(`
+    SELECT conname, pg_get_constraintdef(oid) AS definition
+    FROM pg_constraint
+    WHERE conrelid = to_regclass($1)
+      AND conname IN ('partner_participant_preview_secret_hash_check', 'partner_participant_preview_secret_hash_required_check')
+    ORDER BY conname
+  `, [`${quoteIdentifier(schema)}.partner_event_participant_previews`])).rows;
+  assert.deepEqual(constraintsAfter, constraintsBefore, "repair must not replay or alter 1011 constraints");
+  assert.equal((await pool.query(
+    "SELECT token_hash FROM partner_event_participant_claim_token_hashes WHERE token_hash = $1", [preservedHash])).rows[0].token_hash,
+  preservedHash, "repair preserves existing tombstones");
+
+  const routine = `${quoteIdentifier(schema)}.record_partner_participant_claim_token_hash`;
+  assert.equal((await pool.query(`SELECT ${routine}($1, NULL, 1) AS inserted`, [preservedHash])).rows[0].inserted, false,
+    "repair preserves the function's idempotent behavior");
 });
 
 integrationTest("partner foundation enforces credentials, tenant integrity, scopes, concurrency and revocation", async t => {

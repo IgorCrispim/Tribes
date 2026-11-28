@@ -21,7 +21,11 @@ integrationTest("participant retention anchors are immutable across event edits,
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}`, max: 24 });
   t.after(async () => { await pool.end(); await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
-  for (const file of (await readdir(migrationDirectory)).filter(name => name.endsWith(".sql")).sort()) {
+  await pool.query("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+  for (const file of (await readdir(migrationDirectory))
+    .filter(name => name.endsWith(".sql") &&
+      name !== "1014_partner_claim_hash_function_owner.sql" &&
+      name !== "1015_partner_runtime_grants.sql").sort()) {
     await pool.query(await readFile(new URL(file, migrationDirectory), "utf8"));
   }
 

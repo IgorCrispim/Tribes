@@ -55,6 +55,25 @@ de hash de prévias em bancos que já aplicaram uma versão mais restritiva da 1
 Pode ser reaplicada: remove e recria somente as constraints de
 `claim_token_hash`, preservando valores e hashes existentes, e revoga privilégios de
 leitura da role `PUBLIC` na tabela de tombstones.
+`1012_repair_partner_claim_hash_function.sql` recria idempotentemente a função
+`record_partner_participant_claim_token_hash` no schema da tabela de tombstones e
+revoga sua execução por `PUBLIC`. Não reaplica as alterações de constraints da 1011
+nem modifica hashes ou participantes. No startup, o backend também compara o banco,
+schema e schemas efetivos das conexões `DATABASE_URL` e `MIGRATION_DATABASE_URL`,
+confere que o runtime enxerga o ledger e valida a função, seu `SECURITY DEFINER`,
+`search_path` fixo e permissões antes de abrir o servidor.
+`1013_migration_content_checksums.sql` inicia a verificação SHA-256 dos arquivos de
+migration. Linhas antigas recebem `NULL` (não é possível comprovar retroativamente
+qual conteúdo foi executado); arquivos aplicados a partir da 1013 guardam seu hash e
+uma alteração posterior do mesmo arquivo impede o startup, exigindo nova migration.
+
+Cada arquivo SQL e sua linha em `schema_migrations` são aplicados na mesma transação,
+sob advisory lock. Blocos `DO` e múltiplas instruções de um arquivo são enviados
+integralmente ao PostgreSQL; qualquer falha reverte o arquivo e não registra seu nome.
+O ledger histórico anterior à 1013 continha nomes, não checksums, e por isso não
+comprovava qual conteúdo de um arquivo havia sido executado. A migration 1012 repara
+a ausência da função sem reaplicar migrations antigas; a 1013 evita novas divergências
+de conteúdo para migrations posteriores.
 
 ## Retenção e privacidade da auditoria de participantes
 
@@ -90,11 +109,18 @@ aplicação ou dono do hash. Os hashes não permitem recuperar segredos.
 Na tabela `partner_event_participant_claim_token_hashes`, o runtime não recebe
 privilégios diretos. Para registrar o hash atual e cada rotação, chama somente
 `record_partner_participant_claim_token_hash(...)`, função `SECURITY DEFINER` do
-migrator que insere com `ON CONFLICT (token_hash) DO NOTHING` e retorna apenas
+migration-owner que insere com `ON CONFLICT (token_hash) DO NOTHING` e retorna apenas
 sucesso/conflito. O runtime precisa de `EXECUTE` nessa função; não precisa de
 `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES` ou `TRIGGER` na tabela.
 A FK `ON DELETE SET NULL` remove o ponteiro ao participante quando o job o retém.
-Migrations usam identidade separada com privilégios DDL/owner.
+Migrations usam identidade separada com privilégios DDL/owner. Em produção,
+`neondb_owner` cria `tribes_partner_claim_hash_owner` como `NOLOGIN`, sem atributos
+elevados. PostgreSQL concede automaticamente a `neondb_owner` membership `ADMIN TRUE`,
+`SET FALSE`, `INHERIT FALSE`; essa é a única membership não-superuser permitida para o
+owner. A role recebe apenas `USAGE` no schema, `INSERT` nas colunas usadas e `SELECT`
+em `token_hash` para resolver `ON CONFLICT`; não recebe acesso às demais colunas nem
+privilégios de escrita adicionais. Em instalações locais sob superuser, `1014` também
+pode criar e configurar o role sem membership.
 
 O papel runtime deve ser não-superuser, `NOBYPASSRLS`, não ser proprietário da tabela
 e não poder assumir outros papéis. `EXECUTE` na função não permite enumerar hashes;
@@ -105,29 +131,39 @@ credenciais entregues pelo gerenciador de segredos:
 
 ```sql
 CREATE ROLE tribes_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
-GRANT EXECUTE ON FUNCTION record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT)
-  TO tribes_app;
 ```
 
 Essa role ainda precisa dos privilégios DML que o backend usa nas demais tabelas;
 esses privilégios também não podem tornar `tribes_app` owner, superuser, `BYPASSRLS`
 ou membro de um papel com leitura da tabela de tombstones. Em produção, configure
-`DATABASE_RUNTIME_ROLE=tribes_app` e use essa mesma role em `DATABASE_URL`. A cada
-startup, a conexão de migration revoga os privilégios diretos dessa role sobre a
-tabela e `PUBLIC` sobre a função, e concede somente `EXECUTE` à role runtime; em seguida, a conexão runtime
-verifica superuser, `BYPASSRLS`, ownership, membership/SET ROLE e privilégios efetivos, falhando
-fechado se algum acesso direto à tabela ou execução pública persistir. `MIGRATION_DATABASE_URL` precisa
-ter privilégios de owner/GRANT para executar esse ajuste. O ajuste ACL não restringe
-owner ou superuser — a validação runtime rejeita esses casos.
+`DATABASE_RUNTIME_ROLE=tribes_app` e use essa mesma role em `DATABASE_URL`. As
+migrations `1011`/`1012` concedem `EXECUTE` enquanto a migration ainda é dona da
+função. A `1014` transfere apenas essa função. Como PostgreSQL exige poder executar
+`SET ROLE` para `ALTER FUNCTION ... OWNER`, a migration usa a opção `ADMIN` da
+membership automática para conceder temporariamente `SET TRUE` numa segunda grant da
+membership. Transfere a função como `neondb_owner` e revoga essa grant temporária na
+mesma transação; a membership automática fica intacta com `SET FALSE` e `INHERIT
+FALSE`. A `1015` instala os GRANTs mínimos das tabelas. O startup não altera essas ACLs.
+A conexão runtime verifica
+superuser, `BYPASSRLS`, ownership, membership/SET ROLE e privilégios efetivos, falhando
+fechado se houver acesso direto à tabela ou execução pública. O runtime não consulta
+`schema_migrations`; a verificação de visibilidade é feita somente por
+`MIGRATION_DATABASE_URL`.
+
+Na produção, execute as migrations com `neondb_owner`, dono dos objetos da aplicação
+e com permissão para criar roles. A `1014` realiza a transferência específica e valida
+a membership automática e os privilégios finais; não usa `REASSIGN OWNED`. Migrations
+`1014` já registradas continuam sendo reconhecidas pelo checksum histórico e não são
+reexecutadas nem têm o checksum do ledger alterado.
 
 O Compose de desenvolvimento usa `tribes`, superuser de bootstrap, para runtime e
 migrations. O Compose de testes usa `tribes_migrator` superuser apenas para migrations
 e fixtures; o backend usa `tribes_app` não-owner e a integração valida seus privilégios
 efetivos. Ambos são locais/efêmeros, não prova das roles de produção. O Compose de
 produção configura `tribes_migrator` como owner/bootstrap e
-monta `backend/postgres-init-runtime-role.sh`, que cria `tribes_app` não-superuser e
-concede os privilégios operacionais nas outras tabelas/sequências. Para tombstones,
-o startup substitui esses grants por `EXECUTE` na função somente e valida a role runtime. Esse
+monta `backend/postgres-init-runtime-role.sh`, que cria `tribes_app` não-superuser. A
+migration `1015` substitui grants anteriores por privilégios mínimos nas
+tabelas/sequências atuais. Esse
 bootstrap roda apenas em volume PostgreSQL vazio. Em volume existente, o entrypoint
 do PostgreSQL não o repete: provisionar/ajustar roles e grants por DBA antes de
 iniciar, conforme `SECURITY.md`. Credenciais e configuração de bancos externos à
@@ -181,8 +217,8 @@ Antes do deploy, guardar evidência redigida mostrando `rolsuper = false`,
 `rolbypassrls = false`; runtime distinto do owner; nenhuma membership em outra role;
 `can_execute = true`; todas as permissões diretas sobre a tabela como `false`; nenhum
 EXECUTE público na função; e migrations executadas por `MIGRATION_DATABASE_URL`, distinta da conexão
-runtime. O código usa `MIGRATION_DATABASE_URL` para `schema_migrations`, DDL e ajuste
-da ACL; queries normais usam `DATABASE_URL`. O repositório não contém valores ou
+runtime. O código usa `MIGRATION_DATABASE_URL` para `schema_migrations`, DDL e grants
+feitos pelas migrations; queries normais usam `DATABASE_URL` sem acesso ao ledger. O repositório não contém valores ou
 evidência das roles reais de produção. Se a inicialização falhar na validação, não
 desabilitar o bloqueio: corrigir roles/ACL no ambiente e repetir a verificação.
 
@@ -201,9 +237,9 @@ transacionais e repetições não voltam a agregar linhas removidas.
 
 O backend aplica migrations no startup por `MIGRATION_DATABASE_URL` (com fallback a
 `DATABASE_URL` nos ambientes locais), conforme o mecanismo existente de
-`schema_migrations`, transações e advisory lock. O executor registra nomes, não
-checksums: alterações em migration já registrada não são reaplicadas. A 1011 é
-incremental justamente para corrigir bancos que já registraram uma versão anterior
+`schema_migrations`, transações e advisory lock. A partir da `1013`, o executor
+registra e confere checksums do conteúdo das migrations; conteúdo divergente falha
+fechado sem reaplicar o arquivo. A `1011` é incremental justamente para corrigir bancos que já registraram uma versão anterior
 da 1009. **O executor ordena nomes lexicograficamente:** as migrations
 `1000`–`1011` vêm antes de `999_*` em uma instalação limpa. `1002` depende da
 fundação de parceiros e das tabelas sociais

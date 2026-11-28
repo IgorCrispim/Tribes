@@ -1,49 +1,43 @@
 import "./load-env.mjs";
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { digestSessionToken, verifyPassword } from "./security.mjs";
 import { getObjectStorage } from "./object-storage.mjs";
 import { SESSION_MAX_AGE_SECONDS, SESSION_RENEW_THRESHOLD_SECONDS } from "./session-policy.mjs";
 import { assertTombstoneRuntimeRole } from "./runtime-role-policy.mjs";
+import {
+  assertAppliedMigrationsVisible,
+  assertMatchingDatabaseTargets,
+  assertPartnerParticipantSecretFunction,
+  PARTNER_CLAIM_HASH_OWNER,
+  runMigrations,
+} from "./migration-runner.mjs";
 
 const { Pool } = pg;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const migrationPool = new Pool({
   connectionString: process.env.MIGRATION_DATABASE_URL ?? process.env.DATABASE_URL,
 });
-const migrationsDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), "migrations");
+const migrationsDirectory = fileURLToPath(new URL("./migrations/", import.meta.url));
 
 export async function initializeSocialStore() {
   if (process.env.NODE_ENV === "production" && !process.env.MIGRATION_DATABASE_URL) {
     throw new Error("MIGRATION_DATABASE_URL is required in production.");
   }
-  await migrationPool.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      name TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  const files = (await readdir(migrationsDirectory)).filter((file) => file.endsWith(".sql")).sort();
-  for (const name of files) {
-    const client = await migrationPool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT pg_advisory_xact_lock(712034)");
-      const applied = await client.query("SELECT 1 FROM schema_migrations WHERE name = $1", [name]);
-      if (applied.rowCount === 0) {
-        await client.query(await readFile(path.join(migrationsDirectory, name), "utf8"));
-        await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [name]);
-      }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
+  const { runtime: runtimeTarget, migrations: migrationTarget } = await assertMatchingDatabaseTargets(pool, migrationPool);
+  const migrationRun = await runMigrations({ pool: migrationPool, migrationsDirectory });
+  if (migrationRun.schema !== migrationTarget.schema) {
+    throw new Error("MIGRATION_DATABASE_URL changed its effective schema between startup validation and migration execution.");
   }
+  if (!migrationRun.checksumsEnabled) {
+    throw new Error("Migration 1013 did not establish the migration content-checksum ledger.");
+  }
+  await assertAppliedMigrationsVisible(migrationPool, migrationRun.schema, migrationRun.migrations);
+  await assertPartnerParticipantSecretFunction(pool, runtimeTarget.schema, {
+    requireRuntimeExecute: false,
+    expectedOwner: PARTNER_CLAIM_HASH_OWNER,
+  });
+
   const runtimeRoleName = process.env.DATABASE_RUNTIME_ROLE;
   if (process.env.NODE_ENV === "production" && !runtimeRoleName) {
     throw new Error("DATABASE_RUNTIME_ROLE is required in production.");
@@ -52,20 +46,11 @@ export async function initializeSocialStore() {
     const runtimeRoleExists = await migrationPool.query(
       "SELECT 1 FROM pg_roles WHERE rolname = $1", [runtimeRoleName]);
     if (!runtimeRoleExists.rowCount) throw new Error("Configured runtime PostgreSQL role does not exist.");
-    const revokeRuntimeSql = (await migrationPool.query(
-      "SELECT format('REVOKE ALL ON TABLE partner_event_participant_claim_token_hashes FROM %I', $1::text) AS sql",
-      [runtimeRoleName])).rows[0].sql;
-    const revokeRuntimeFunctionSql = (await migrationPool.query(
-      "SELECT format('REVOKE ALL ON FUNCTION record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT) FROM %I', $1::text) AS sql",
-      [runtimeRoleName])).rows[0].sql;
-    const grantRuntimeFunctionSql = (await migrationPool.query(
-      "SELECT format('GRANT EXECUTE ON FUNCTION record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT) TO %I', $1::text) AS sql",
-      [runtimeRoleName])).rows[0].sql;
-    await migrationPool.query(revokeRuntimeSql);
-    await migrationPool.query("REVOKE ALL ON FUNCTION record_partner_participant_claim_token_hash(CHAR, UUID, BIGINT) FROM PUBLIC");
-    await migrationPool.query(revokeRuntimeFunctionSql);
-    await migrationPool.query(grantRuntimeFunctionSql);
   }
+
+  await assertPartnerParticipantSecretFunction(pool, runtimeTarget.schema, {
+    expectedOwner: PARTNER_CLAIM_HASH_OWNER,
+  });
 
   if (process.env.NODE_ENV === "production") {
     const tombstoneAccess = (await pool.query(`
