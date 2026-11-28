@@ -16,6 +16,7 @@ import { deleteExpiredTribeMessages, getSessionUser, initializeSocialStore } fro
 import { startEmailQueueWorker } from "./email-queue-worker.mjs";
 import { handlePartnerRequest } from "./partner-api.mjs";
 import { handlePartnerAdminRequest } from "./partner-admin-api.mjs";
+import { handleSwaggerRequest } from "./swagger-docs.mjs";
 import { partnerStore } from "./partner-store.mjs";
 
 const PORT = Number(process.env.PORT ?? 4000);
@@ -94,6 +95,7 @@ const server = createServer(async (request, response) => {
     response.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   }
   const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+  if (await handleSwaggerRequest(request, response, new URL(request.url ?? "/", "http://localhost"))) return;
   if (await handlePartnerRequest(request, response, new URL(request.url ?? "/", "http://localhost"))) return;
   const origin = request.headers.origin;
   if (origin && !["GET", "HEAD", "OPTIONS"].includes(request.method ?? "GET") && !isAllowedFrontendOrigin(origin)) {

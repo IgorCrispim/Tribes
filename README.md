@@ -49,6 +49,11 @@ ações sociais na Tribes. Veja o provisionamento operacional e contrato em
 continuam independentes. Os testes completos rodam em ambiente efêmero e isolado
 com `compose.test.yaml`, conforme a documentação da API.
 
+A interface Swagger está disponível em `/api/docs` e o contrato OpenAPI em
+`/api/docs/openapi.json`. As chamadas com API key são server-to-server e não
+podem ser executadas diretamente pelo navegador; use a documentação no backend
+da integração parceira.
+
 O painel `/partners` permite aos mesmos emails configurados em `METRICS_ADMIN_EMAILS`
 cadastrar empresas, aplicações e solicitar credenciais. A chave é enviada por um
 link e código ao email do contato, e só é gerada após a confirmação; ela aparece uma

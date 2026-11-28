@@ -3,7 +3,7 @@
   "info": {
     "title": "Tribes Partner API",
     "version": "1.0.0",
-    "description": "API server-to-server de parceiros e rotas de consentimento social separadas. Recursos provisionais permanecem fora do feed social; vínculos sociais exigem sessão de moderador."
+    "description": "API Tribes para integrações server-to-server e fluxos sociais relacionados. Para parceiros, use HTTPS e envie a API key no cabeçalho Authorization: Bearer. As rotas de parceiro não aceitam chamadas originadas de navegadores nem parâmetros de consulta. Cada operação informa o escopo necessário; os escopos efetivos são a interseção entre os escopos da chave e da aplicação. Recursos provisionais permanecem fora do feed social. As rotas de consentimento social são separadas e exigem sessão Tribes de um moderador autorizado."
   },
   "servers": [{ "url": "/", "description": "Host atual da instalação Tribes" }],
   "paths": {
