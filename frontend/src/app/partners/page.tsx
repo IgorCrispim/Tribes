@@ -11,6 +11,45 @@ const SCOPES = [
   "organizer-grants:read",
 ] as const;
 
+const SCOPE_DETAILS: Record<Scope, { label: string; description: string }> = {
+  "status:read": {
+    label: "Consultar o status da API",
+    description: "Verifica se a API e a integração estão disponíveis.",
+  },
+  "events:read": {
+    label: "Consultar eventos",
+    description: "Lista eventos da integração e consulta seus detalhes.",
+  },
+  "events:write": {
+    label: "Criar e gerenciar eventos",
+    description: "Cria, atualiza e cancela eventos da integração.",
+  },
+  "organizers:write": {
+    label: "Gerenciar tribos da integração",
+    description: "Cria e atualiza tribos provisionais; não concede poderes de moderação.",
+  },
+  "moderators:read": {
+    label: "Consultar pedidos e convites",
+    description: "Consulta o andamento sem revelar dados pessoais dos envolvidos.",
+  },
+  "moderators:write": {
+    label: "Solicitar moderação",
+    description: "Envia, reenvia ou cancela pedidos pendentes; não altera moderadores ativos.",
+  },
+  "participants:write": {
+    label: "Gerenciar inscrições e ingressos",
+    description: "Cria ou cancela inscrições e renova segredos de resgate.",
+  },
+  "invitations:write": {
+    label: "Gerenciar convites",
+    description: "Cria, reenvia ou cancela convites individuais para participantes.",
+  },
+  "organizer-grants:read": {
+    label: "Consultar organizadores designados",
+    description: "Consulta designações ativas de organizadores humanos.",
+  },
+};
+
 type Scope = typeof SCOPES[number];
 type Credential = { id: string; label: string; scopes: Scope[]; createdAt: string; expiresAt: string; revokedAt: string | null };
 type Application = { id: string; slug: string; name: string; status: "active" | "disabled"; scopes: Scope[]; requestsPerMinute: number; credentials: Credential[] };
@@ -35,16 +74,35 @@ async function parseResponse(response: Response) {
 }
 
 function ScopeChecklist({
-  available = [...SCOPES], value, onChange,
-}: { available?: Scope[]; value: Scope[]; onChange: (scopes: Scope[]) => void }) {
-  return <div className="grid gap-2 sm:grid-cols-2">
-    {available.map(scope => <label key={scope} className="flex items-center gap-2 text-xs text-muted-foreground">
-      <input type="checkbox" checked={value.includes(scope)} onChange={event => onChange(
-        event.target.checked ? [...value, scope] : value.filter(item => item !== scope),
-      )} />
-      <code>{scope}</code>
-    </label>)}
-  </div>;
+  available = [...SCOPES], value, onChange, title, description,
+}: {
+  available?: Scope[];
+  value: Scope[];
+  onChange: (scopes: Scope[]) => void;
+  title: string;
+  description: string;
+}) {
+  return <fieldset className="space-y-3">
+    <legend className="text-sm font-semibold">{title}</legend>
+    <p className="text-xs text-muted-foreground">{description}</p>
+    <div className="grid gap-2 sm:grid-cols-2">
+      {available.map(scope => <label key={scope} className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-background p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
+        <input
+          className="mt-0.5 size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          type="checkbox"
+          checked={value.includes(scope)}
+          onChange={event => onChange(
+            event.target.checked ? [...value, scope] : value.filter(item => item !== scope),
+          )}
+        />
+        <span className="min-w-0 space-y-1">
+          <span className="block text-sm font-semibold text-foreground">{SCOPE_DETAILS[scope].label}</span>
+          <span className="block text-xs leading-relaxed text-muted-foreground">{SCOPE_DETAILS[scope].description}</span>
+          <code className="block break-all text-[11px] text-muted-foreground/80">{scope}</code>
+        </span>
+      </label>)}
+    </div>
+  </fieldset>;
 }
 
 export default function PartnersAdminPage() {
@@ -205,10 +263,15 @@ export default function PartnersAdminPage() {
             <h3 className="flex items-center gap-2 text-sm font-bold"><Plus className="size-4 text-primary" /> Nova aplicação</h3>
             <div className="grid gap-3 sm:grid-cols-3">
               <label className="space-y-1 text-xs font-medium">Nome<input className={fieldClass()} value={applicationForm(partner.id).name} onChange={event => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), name: event.target.value } }))} required minLength={2} maxLength={120} /></label>
-              <label className="space-y-1 text-xs font-medium">Slug<input className={fieldClass()} value={applicationForm(partner.id).slug} onChange={event => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), slug: event.target.value } }))} required pattern="[a-z0-9][a-z0-9_-]{1,79}" placeholder="ticketing" /></label>
-              <label className="space-y-1 text-xs font-medium">Requisições por minuto<input className={fieldClass()} type="number" min={1} max={10000} value={applicationForm(partner.id).requestsPerMinute} onChange={event => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), requestsPerMinute: event.target.value } }))} required /></label>
+              <label className="space-y-1 text-xs font-medium">Identificador (slug)<input className={fieldClass()} value={applicationForm(partner.id).slug} onChange={event => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), slug: event.target.value } }))} required pattern="[a-z0-9][a-z0-9_-]{1,79}" placeholder="ex.: ticketing" /><span className="block text-[11px] font-normal text-muted-foreground">Nome curto usado para identificar a integração.</span></label>
+              <label className="space-y-1 text-xs font-medium">Limite de requisições por minuto<input className={fieldClass()} type="number" min={1} max={10000} value={applicationForm(partner.id).requestsPerMinute} onChange={event => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), requestsPerMinute: event.target.value } }))} required /><span className="block text-[11px] font-normal text-muted-foreground">Máximo de chamadas à API por minuto.</span></label>
             </div>
-            <ScopeChecklist value={applicationForm(partner.id).scopes} onChange={scopes => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), scopes } }))} />
+            <ScopeChecklist
+              title="Permissões disponíveis para esta aplicação"
+              description="Selecione o que a integração poderá fazer. Cada chave criada depois poderá receber apenas parte destas permissões."
+              value={applicationForm(partner.id).scopes}
+              onChange={scopes => setApplicationForms(current => ({ ...current, [partner.id]: { ...applicationForm(partner.id), scopes } }))}
+            />
             <Button type="submit" variant="outline" disabled={busy || partner.status !== "active"}>Criar aplicação</Button>
           </form>
 
@@ -234,7 +297,13 @@ export default function PartnersAdminPage() {
                     <label className="space-y-1 text-xs font-medium">Identificação da chave<input className={fieldClass()} value={form.label} onChange={event => setDeliveryForm(application, { label: event.target.value })} minLength={2} maxLength={120} required /></label>
                     <label className="space-y-1 text-xs font-medium sm:col-span-2">Validade da chave<input className={fieldClass()} type="datetime-local" value={form.expiresAt} onChange={event => setDeliveryForm(application, { expiresAt: event.target.value })} required /></label>
                   </div>
-                  <div><p className="mb-2 text-xs font-semibold">Permissões desta chave</p><ScopeChecklist available={application.scopes} value={form.scopes} onChange={scopes => setDeliveryForm(application, { scopes })} /></div>
+                  <ScopeChecklist
+                    title="Permissões desta chave"
+                    description="Escolha apenas os acessos necessários para esta chave. As opções estão limitadas às permissões da aplicação."
+                    available={application.scopes}
+                    value={form.scopes}
+                    onChange={scopes => setDeliveryForm(application, { scopes })}
+                  />
                   <p className="text-xs text-muted-foreground">O email contém o link e o código. A chave só será criada quando o contato confirmar o código; ela será mostrada uma única vez.</p>
                   <Button type="submit" disabled={busy || partner.status !== "active" || application.status !== "active" || form.scopes.length === 0}><Send className="size-4" /> Enviar link e código</Button>
                 </form>
