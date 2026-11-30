@@ -95,6 +95,22 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
     }
     try {
       const route = resolveRoute(url.pathname, request.method);
+      // Read and validate every bounded write body before withAuthorization opens
+      // its transaction or acquires key/application/resource locks.
+      let validatedBody;
+      if (route?.kind === "tribes" && request.method === "POST") {
+        validatedBody = parsePartnerTribe(await readPartnerJson(request), { creating: true });
+      } else if (route?.kind === "tribe" && request.method === "PATCH") {
+        validatedBody = parsePartnerTribe(await readPartnerJson(request), { externalTribeId: externalPathId(route.id, "tribo") });
+      } else if (route?.kind === "events" && request.method === "POST") {
+        validatedBody = parsePartnerEvent(await readPartnerJson(request), { creating: true });
+      } else if (route?.kind === "event" && request.method === "PATCH") {
+        validatedBody = parsePartnerEvent(await readPartnerJson(request));
+      } else if (route?.kind === "participant" && request.method === "POST") {
+        validatedBody = parsePartnerParticipant(await readPartnerJson(request));
+      } else if (route?.kind === "participantClaimToken" && request.method === "PUT") {
+        validatedBody = parsePartnerParticipant(await readPartnerJson(request));
+      }
       const result = await store.withAuthorization(token, route?.scopes ?? [], async (client, principal) => {
         if ([...url.searchParams].length > 0) return { status: 400, code: "invalid_payload", error: "Este endpoint não aceita parâmetros de consulta." };
         if (!route) return routeNotFound();
@@ -111,8 +127,7 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
         }
         if (route.kind === "tribes") {
           if (request.method !== "POST") return methodNotAllowed(route.allow);
-          const tribe = parsePartnerTribe(await readPartnerJson(request), { creating: true });
-          const result = await store.createPartnerTribe(client, principal, tribe);
+          const result = await store.createPartnerTribe(client, principal, validatedBody);
           return { status: result.created ? 201 : 200, data: result };
         }
         if (route.kind === "tribe") {
@@ -122,8 +137,7 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
             const tribe = await store.getPartnerTribe(client, principal, externalTribeId);
             return tribe ? { status: 200, data: { tribe } } : { status: 404, code: "resource_not_found", error: "Recurso não encontrado." };
           }
-          const tribe = parsePartnerTribe(await readPartnerJson(request), { externalTribeId });
-          return { status: 200, data: { tribe: await store.updatePartnerTribe(client, principal, tribe) } };
+          return { status: 200, data: { tribe: await store.updatePartnerTribe(client, principal, validatedBody) } };
         }
         if (route.kind === "organizerGrants") {
           if (request.method !== "GET") return methodNotAllowed(route.allow);
@@ -132,8 +146,7 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
         }
         if (route.kind === "events") {
           if (request.method !== "POST") return methodNotAllowed(route.allow);
-          const event = parsePartnerEvent(await readPartnerJson(request), { creating: true });
-          const result = await store.createPartnerEvent(client, principal, event);
+          const result = await store.createPartnerEvent(client, principal, validatedBody);
           return { status: result.created ? 201 : 200, data: result };
         }
         if (route.kind === "eventCancel") {
@@ -144,9 +157,8 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
           const externalEventId = externalPathId(route.eventId, "evento");
           const externalParticipantId = externalPathId(route.participantId, "participante");
           if (request.method === "POST") {
-            const participant = parsePartnerParticipant(await readPartnerJson(request));
             const result = await store.createPartnerEventParticipant(client, principal,
-              externalEventId, externalParticipantId, participant.claimToken);
+              externalEventId, externalParticipantId, validatedBody.claimToken);
             return { status: result.created ? 201 : 200, data: result };
           }
           if (request.method === "DELETE") {
@@ -159,9 +171,8 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
           if (request.method !== "PUT") return methodNotAllowed(route.allow);
           const externalEventId = externalPathId(route.eventId, "evento");
           const externalParticipantId = externalPathId(route.participantId, "participante");
-          const participant = parsePartnerParticipant(await readPartnerJson(request));
           return { status: 200, data: await store.rotatePartnerParticipantClaimToken(client, principal,
-            externalEventId, externalParticipantId, participant.claimToken) };
+            externalEventId, externalParticipantId, validatedBody.claimToken) };
         }
         if (route.kind === "event") {
           if (!(["GET", "PATCH"].includes(request.method))) return methodNotAllowed(route.allow);
@@ -170,15 +181,14 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
             const event = await store.getPartnerEvent(client, principal, externalEventId);
             return event ? { status: 200, data: { event } } : { status: 404, code: "resource_not_found", error: "Recurso não encontrado." };
           }
-          const event = parsePartnerEvent(await readPartnerJson(request));
-          return { status: 200, data: { event: await store.updatePartnerEvent(client, principal, externalEventId, event) } };
+          return { status: 200, data: { event: await store.updatePartnerEvent(client, principal, externalEventId, validatedBody) } };
         }
         return routeNotFound();
       });
       if (result.error) fail(result.status, result.code, result.error, result.headers);
       else sendJson(response, result.status, result.data);
     } catch (error) {
-      if (error instanceof PartnerError) {
+        if (error instanceof PartnerError) {
         if (error.statusCode === 401) authLimiter.record(ip);
         fail(error.statusCode, error.code, error.message, error.headers);
       } else {

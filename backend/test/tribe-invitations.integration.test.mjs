@@ -129,8 +129,8 @@ integrationTest("tribe invitations enforce email, ownership, status and private 
   assert.notEqual(saved.rows[0].token_hash, invitationToken);
   assert.equal((await call(other, "/api/invitations/resolve", "POST", { token: invitationToken })).response.status, 404);
   assert.equal((await call(null, "/api/auth/register", "POST", { email: newEmail, invitationToken })).response.status, 202);
-  const registrationEmail = await waitForLink(newEmail, /https?:\/\/[^\s<"]+\/cadastro\/confirmar\?token=[^\s<"]+/);
-  const registrationToken = new URL(registrationEmail.url).searchParams.get("token");
+  const registrationEmail = await waitForLink(newEmail, /https?:\/\/[^\s<"]+\/cadastro\/confirmar#token=[^\s<"]+/);
+  const registrationToken = new URLSearchParams(new URL(registrationEmail.url).hash.slice(1)).get("token");
   const registration = await call(null, "/api/auth/register/complete", "POST", { token: registrationToken, name: "Novo Convidado", password: "Integration-test-password" });
   assert.equal(registration.response.status, 201, JSON.stringify(registration.data));
   assert.equal(registration.data.invitationTribeId, tribeId);

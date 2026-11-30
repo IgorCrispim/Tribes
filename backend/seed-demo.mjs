@@ -1,5 +1,5 @@
 import pg from "pg";
-import { hashPassword } from "./security.mjs";
+import { hashPassword, passwordPolicyError } from "./security.mjs";
 
 const { Pool } = pg;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -158,7 +158,10 @@ const postPrompts = [
   "Conta pra gente: como você começou a se interessar por esse assunto?",
 ];
 
-const passwordHash = await hashPassword(process.env.DEMO_USER_PASSWORD ?? "TribesDemo2026!");
+if (!process.env.DEMO_USER_PASSWORD || passwordPolicyError(process.env.DEMO_USER_PASSWORD)) {
+  throw new Error("Configure DEMO_USER_PASSWORD com pelo menos 12 caracteres e não use uma senha comum.");
+}
+const passwordHash = await hashPassword(process.env.DEMO_USER_PASSWORD);
 const client = await pool.connect();
 
 try {
@@ -229,7 +232,7 @@ try {
   console.log(
     `Seed concluído: ${people.length} usuários de demonstração, ${tribes.length} tribos e ${postsCreated} novos posts.`
   );
-  console.log("Contas de demonstração: nome.sobrenome@demo.tribes.local (senha padrão: TribesDemo2026!).");
+  console.log("Contas de demonstração criadas; a senha é a informada em DEMO_USER_PASSWORD.");
 } catch (error) {
   await client.query("ROLLBACK");
   throw error;

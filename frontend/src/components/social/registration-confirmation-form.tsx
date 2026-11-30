@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { LoaderCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,14 +11,24 @@ import { PASSWORD_HINT, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, passwordPolicy
 import { ThemeToggle } from "@/components/theme/theme-toggle";
 import { clearInvitationToken, getInvitationToken } from "@/lib/invitation-token";
 import { getParticipantClaimSession, notifySocialSessionReady } from "@/lib/partner-participant-claim-session";
+import { captureUrlSecret } from "@/lib/url-secret.mjs";
 
-export function RegistrationConfirmationForm({ token }: { token: string }) {
+export function RegistrationConfirmationForm() {
   const router = useRouter();
+  const [token, setToken] = useState("");
+  const [tokenReady, setTokenReady] = useState(false);
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [passwordConfirmation, setPasswordConfirmation] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    // The secret exists only in the browser fragment and must be scrubbed immediately.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setToken(captureUrlSecret());
+    setTokenReady(true);
+  }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -80,7 +90,9 @@ export function RegistrationConfirmationForm({ token }: { token: string }) {
       <section className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-lg sm:p-8">
         <h1 className="font-heading text-2xl font-extrabold">Finalize sua conta</h1>
         <p className="mt-2 text-sm text-muted-foreground">Escolha como você aparecerá nas tribos e crie uma senha segura. Se estiver resgatando um ingresso em outra aba, ela continuará o resgate automaticamente.</p>
-        {!token ? (
+        {!tokenReady ? (
+          <p role="status" className="mt-6 text-sm text-muted-foreground">Validando o link...</p>
+        ) : !token ? (
           <p role="alert" className="mt-6 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
             O link está incompleto. Solicite um novo link de cadastro.
           </p>

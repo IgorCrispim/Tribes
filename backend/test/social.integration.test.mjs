@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import https from "node:https";
 import pg from "pg";
+import sharp from "sharp";
 import { digestSessionToken } from "../security.mjs";
 import { createObjectStorage, getObjectStorage } from "../object-storage.mjs";
 import { transferLegacyImageRow } from "../legacy-image-migration.mjs";
@@ -11,6 +12,9 @@ const { Pool } = pg;
 const origin = process.env.TRIBES_TEST_ORIGIN;
 const mailhogApi = process.env.MAILHOG_API_URL;
 const integrationTest = origin && mailhogApi && process.env.R2_ENDPOINT && process.env.R2_BUCKET_NAME ? test : test.skip;
+const validPngDataUrl = `data:image/png;base64,${(await sharp({
+  create: { width: 1, height: 1, channels: 4, background: "white" },
+}).png().toBuffer()).toString("base64")}`;
 
 function decodeMailhogBodies(parts) {
   return parts.map((part) => {
@@ -58,12 +62,12 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
       const search = await fetch(`${mailhogApi}/api/v2/search?kind=to&query=${encodeURIComponent(email)}`);
       const messages = await search.json();
       const body = decodeMailhogBodies(messages.items?.[0]?.MIME?.Parts ?? []);
-      const match = body.match(/https?:\/\/[^\s<"]+\/cadastro\/confirmar\?token=[^\s<"]+/);
+      const match = body.match(/https?:\/\/[^\s<"]+\/cadastro\/confirmar#token=[^\s<"]+/);
       if (match) registrationLink = match[0];
       else await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.ok(registrationLink, "MailHog deve receber o link de cadastro");
-    const token = new URL(registrationLink).searchParams.get("token");
+    const token = new URLSearchParams(new URL(registrationLink).hash.slice(1)).get("token");
     assert.ok(token);
     const registrationExpiry = await pool.query(
       `SELECT EXTRACT(EPOCH FROM (expires_at - created_at)) AS ttl_seconds
@@ -77,6 +81,11 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
       body: JSON.stringify({ name: `Tester ${label}`, token, password: "Integration-test-password" }),
     });
     assert.equal(response.status, 201, JSON.stringify(data));
+    const repeatForExistingAccount = await call(null, "/api/auth/register", {
+      method: "POST", body: JSON.stringify({ email }),
+    });
+    assert.equal(repeatForExistingAccount.response.status, requestResponse.status);
+    assert.equal(repeatForExistingAccount.data.message, requestData.message);
     const cookie = response.headers.get("set-cookie")?.split(";")[0];
     assert.ok(cookie);
     userIds.push(data.user.id);
@@ -193,13 +202,13 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
     const search = await fetch(`${mailhogApi}/api/v2/search?kind=to&query=${encodeURIComponent(alice.user.email)}`);
     const messages = await search.json();
     const body = decodeMailhogBodies((messages.items ?? []).flatMap((message) => message.MIME?.Parts ?? []));
-    const match = body.match(/https?:\/\/[^\s<"]+\/senha\/redefinir\?token=[^\s<"]+/);
+    const match = body.match(/https?:\/\/[^\s<"]+\/senha\/redefinir#token=[^\s<"]+/);
     if (match) resetLink = match[0];
     else await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.ok(resetLink, "MailHog deve receber o link de redefinição de senha");
-  const resetToken = new URL(resetLink).searchParams.get("token");
-  for (const weak of ["Ab!", "semmaiuscula!", "SemEspecial1", "Sem espaço 1"]) {
+  const resetToken = new URLSearchParams(new URL(resetLink).hash.slice(1)).get("token");
+  for (const weak of ["curta", "senha123456789"]) {
     const rejected = await call(null, "/api/auth/password-reset/complete", {
       method: "POST",
       body: JSON.stringify({ token: resetToken, password: weak }),
@@ -370,7 +379,7 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
   assert.equal((await call(bob, "/api/dm/conversations")).data.conversations[0].unreadCount, 0);
   assert.equal((await call(alice, `/api/dm/conversations/${directConversationId}`)).data.conversation.peer.id, bob.user.id);
 
-  const profileImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmL8AAAAASUVORK5CYII=";
+  const profileImage = validPngDataUrl;
   const profileUpdate = await call(alice, "/api/profile", {
     method: "PATCH",
     body: JSON.stringify({ name: "Alice Perfil", aboutMe: "Gosto de jogos e comunidades.", interests: [], avatar: profileImage }),
@@ -500,6 +509,16 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
   const privateList = await call(bob, "/api/tribes");
   assert.equal(privateList.data.tribes.find((tribe) => tribe.id === privateTribe.id)?.isPrivate, true);
   assert.equal(privateList.data.tribes.find((tribe) => tribe.id === tribeOne.id)?.isPrivate, false);
+  const privateDiscovery = await call(empty, `/api/tribes?q=${encodeURIComponent("Tribo privada de teste")}`);
+  assert.equal(privateDiscovery.data.tribes.some(tribe => tribe.id === privateTribe.id), false,
+    "private descriptions must not act as search oracle for non-members");
+  const privateNameDiscovery = await call(empty, `/api/tribes?q=${encodeURIComponent(privateTribe.name)}`);
+  const undisclosedPrivate = privateNameDiscovery.data.tribes.find(tribe => tribe.id === privateTribe.id);
+  assert.ok(undisclosedPrivate, "private tribe remains discoverable by its public-facing name");
+  assert.equal(undisclosedPrivate.description, "");
+  assert.equal(undisclosedPrivate.city, "");
+  assert.equal(undisclosedPrivate.neighborhood, "");
+  assert.equal(undisclosedPrivate.memberCount, 0);
   const privateDetail = await call(null, `/api/tribes/${privateTribe.id}`);
   for (const data of [privateCreated.data, privateList.data, privateDetail.data]) {
     const serialized = JSON.stringify(data);
@@ -589,12 +608,8 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
   await assert.rejects(getObjectStorage().getObject(autoDeleteImage.rows[0].image_key));
 
   const tribeToDelete = await createTribe(alice, "for-deletion");
-  const deletionPostId = await createPost(
-    alice,
-    tribeToDelete,
-    "Publicação que será removida com a tribo.",
-    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmL8AAAAASUVORK5CYII="
-  );
+  const deletionPostId = await createPost(alice, tribeToDelete,
+    "Publicação que será removida com a tribo.", validPngDataUrl);
   const deletionImage = await pool.query("SELECT image_key FROM content_images WHERE content_id = $1", [deletionPostId]);
   assert.ok(deletionImage.rows[0].image_key);
   const deleteTribePath = `/api/tribes/${tribeToDelete.id}`;
@@ -706,14 +721,14 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
   })).response.status, 400);
   const pollWithImage = await call(alice, `/api/tribes/${tribeOne.id}/posts`, {
     method: "POST",
-    body: JSON.stringify({ body: "Enquete com imagem", pollOptions: ["Sim", "Não"], image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmL8AAAAASUVORK5CYII=" }),
+    body: JSON.stringify({ body: "Enquete com imagem", pollOptions: ["Sim", "Não"], image: validPngDataUrl }),
   });
   assert.equal(pollWithImage.response.status, 201, JSON.stringify(pollWithImage.data));
   const eventWithImage = await call(alice, `/api/tribes/${tribeOne.id}/events`, {
     method: "POST",
     body: JSON.stringify({
       body: "Evento com imagem", title: "Encontro", location: "Praça", startsAt: "2030-01-01T18:00:00.000Z",
-      image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmL8AAAAASUVORK5CYII=",
+      image: validPngDataUrl,
     }),
   });
   assert.equal(eventWithImage.response.status, 201, JSON.stringify(eventWithImage.data));
@@ -788,7 +803,7 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
   assert.ok(!chatAfterRetention.data.messages.some((message) => message.id === bobMessage.data.message.id));
 
   assert.equal((await call(bob, "/api/events")).response.status, 200);
-  const imageData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmL8AAAAASUVORK5CYII=";
+  const imageData = validPngDataUrl;
   assert.equal((await call(empty, `/api/tribes/${tribeOne.id}/posts`, {
     method: "POST", body: JSON.stringify({ body: "Sem associação", image: imageData }),
   })).response.status, 403);
@@ -860,10 +875,10 @@ integrationTest("authenticated social feed, event attendance, likes, comments an
   const signedImageResponse = await requestSignedImage(signedImageUrl);
   assert.equal(signedImageResponse.statusCode, 200);
   assert.equal(signedImageResponse.headers["content-type"], "image/png");
-  assert.deepEqual(signedImageResponse.data, Buffer.from(imageData.split(",")[1], "base64"));
   const postImageBytes = await getObjectStorage().getObject(storedPostImage.rows[0].image_key);
   assert.equal(postImageBytes.mimeType, "image/png");
-  assert.equal(postImageBytes.data.length, Buffer.from(imageData.split(",")[1], "base64").length);
+  assert.deepEqual(signedImageResponse.data, postImageBytes.data);
+  assert.ok(postImageBytes.data.length > 0);
   assert.equal((await requestImage(bob, `/api/content/${imagePostId}/image`)).status, 302);
   assert.equal((await call(empty, `/api/content/${imagePostId}/image`)).response.status, 404);
   await new Promise((resolve) => setTimeout(resolve, 10));

@@ -28,20 +28,17 @@ test("feed cursors are validated before reaching SQL", () => {
   assert.throws(() => decodeCursor(invalidDate), { statusCode: 400 });
 });
 
-test("password policy requires 6+ characters, one uppercase letter and one special character", () => {
-  assert.equal(passwordPolicyError("Ab!def"), null);
-  assert.equal(passwordPolicyError("Áb-def"), null);
-  assert.equal(passwordPolicyError("TribesDemo2026!"), null);
-  assert.match(passwordPolicyError("Ab!de"), /entre 6 e 128/);
-  assert.match(passwordPolicyError("ab!defgh"), /maiúscula/);
-  assert.match(passwordPolicyError("Abcdefgh1"), /especial/);
-  assert.match(passwordPolicyError("Abc def 12"), /especial/);
-  assert.match(passwordPolicyError("A!".repeat(65)), /entre 6 e 128/);
+test("new passwords allow long passphrases without artificial character rules", () => {
+  assert.equal(passwordPolicyError("uma frase-senha segura com doze caracteres"), null);
+  assert.equal(passwordPolicyError("cafe com leite e pao 2026"), null);
+  assert.match(passwordPolicyError("frase curta"), /entre 12 e 128/);
+  assert.match(passwordPolicyError("senha123456789"), /menos comum/);
+  assert.match(passwordPolicyError("A".repeat(129)), /entre 12 e 128/);
   assert.match(passwordPolicyError(undefined), /senha/);
 });
 
 test("existing hashes keep verifying regardless of the current password policy", async () => {
-  const legacy = await hashPassword("senha-antiga-sem-maiuscula");
-  assert.notEqual(passwordPolicyError("senha-antiga-sem-maiuscula"), null);
-  assert.equal(await verifyPassword("senha-antiga-sem-maiuscula", legacy), true);
+  const legacy = await hashPassword("old");
+  assert.notEqual(passwordPolicyError("old"), null);
+  assert.equal(await verifyPassword("old", legacy), true);
 });

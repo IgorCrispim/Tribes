@@ -6,6 +6,7 @@ import { wakeEmailQueueWorker } from "./email-queue-worker.mjs";
 import { registrationMessageForDelivery } from "./registration-message.mjs";
 import { recordAnalyticsEvent } from "./analytics-store.mjs";
 import { SESSION_IDLE_TTL_SECONDS } from "./session-policy.mjs";
+import { createScopedRateLimiter } from "./rate-limiter.mjs";
 import { partnerStore } from "./partner-store.mjs";
 import {
   addComment,
@@ -29,7 +30,7 @@ import {
   updateContent,
   updateTribeMessage,
   deleteContent,
-  createSession,
+  createSessionIfPasswordHashCurrent,
   createTribe,
   createTribeInvitation,
   listTribeInvitations,
@@ -53,7 +54,6 @@ import {
   getUserByEmail,
   getUserPasswordHash,
   changeUserPassword,
-  waitForEmailQueueDelivery,
   getUserProfileImage,
   joinTribe,
   listPopularPublicTribes,
@@ -73,7 +73,8 @@ const SESSION_COOKIE = "tribes_session";
 const MAX_POST_PAYLOAD_SIZE = MAX_IMAGE_DATA_URL_SIZE;
 const MAX_PROFILE_PAYLOAD_SIZE = MAX_POST_PAYLOAD_SIZE;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const authAttempts = new Map();
+const authLimiter = createScopedRateLimiter();
+const imageUploadLimiter = createScopedRateLimiter({ maxEntries: 20_000 });
 const apiAttempts = new Map();
 const RATE_WINDOW_MS = 60_000;
 const dummyPasswordHash = hashPassword("tribes-invalid-account-password");
@@ -90,20 +91,29 @@ function readCookie(request, name) {
   return null;
 }
 
-function allowAuthAttempt(request, identifier) {
-  const now = Date.now();
-  const ip = String(request.socket.remoteAddress ?? "unknown").slice(0, 64);
-  const key = ip + ":" + String(identifier ?? "unknown").slice(0, 254);
-  if (authAttempts.size > 2000) {
-    for (const [key, attempt] of authAttempts) if (now - attempt.startedAt > 60_000) authAttempts.delete(key);
-  }
-  const attempt = authAttempts.get(key);
-  if (!attempt || now - attempt.startedAt > 60_000) {
-    authAttempts.set(key, { count: 1, startedAt: now });
-    return true;
-  }
-  attempt.count += 1;
-  return attempt.count <= 12;
+function allowAuthAttempt(request, operation, identifier) {
+  const limits = operation === "login" ? { ipLimit: 40, identifierLimit: 12 }
+    : operation === "register" || operation === "password-reset" ? { ipLimit: 10, identifierLimit: 3 }
+      : operation === "tribe-join" ? { ipLimit: 50, identifierLimit: 12 }
+      : { ipLimit: 20, identifierLimit: 8 };
+  const result = authLimiter.consume({
+    ip: String(request.socket.remoteAddress ?? "unknown").slice(0, 64),
+    operation,
+    identifier: digestSessionToken(String(identifier ?? "unknown").slice(0, 512)),
+    ...limits,
+  });
+  return result.allowed;
+}
+
+function allowImageUpload(request, user) {
+  return imageUploadLimiter.consume({
+    ip: String(request.socket.remoteAddress ?? "unknown").slice(0, 64),
+    operation: "image-upload",
+    identifier: String(user.id),
+    ipLimit: 20,
+    identifierLimit: 10,
+    windowMs: 10 * 60_000,
+  }).allowed;
 }
 
 function sessionCookie(token, maxAgeSeconds = SESSION_IDLE_TTL_SECONDS) {
@@ -173,7 +183,7 @@ function allowApiAttempt(request, user, method) {
   }
   const write = !["GET", "HEAD", "OPTIONS"].includes(method);
   const key = user ? `user:${user.id}:${write ? "write" : "read"}` : `ip:${request.socket.remoteAddress ?? "unknown"}`;
-  const writeLimit = process.env.NODE_ENV === "development" ? 100 : 45;
+  const writeLimit = process.env.NODE_ENV === "development" ? 300 : 45;
   const limit = user ? (write ? writeLimit : 180) : 30;
   const attempt = apiAttempts.get(key);
   if (!attempt || now - attempt.startedAt > RATE_WINDOW_MS) {
@@ -214,30 +224,22 @@ export async function handleSocialRequest(request, response, url) {
     if (pathname === "/api/auth/register" && method === "POST") {
       const payload = await readJson(request);
       const email = requiredString(payload.email, "e-mail", 3, 254).toLowerCase();
-      if (!allowAuthAttempt(request, email)) {
+      if (!allowAuthAttempt(request, "register", email)) {
         sendJson(response, 429, { error: "Muitas tentativas. Aguarde um minuto e tente novamente." }, { "Retry-After": "60" });
         return true;
       }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw invalid("Informe um e-mail válido.");
-      const existingUser = await getUserByEmail(email);
-      let message;
-      if (!existingUser) {
-        const inviteToken = typeof payload.invitationToken === "string" && payload.invitationToken.length <= 200 ? payload.invitationToken : "";
-        const invitationId = inviteToken ? await invitationForRegistration(email, digestSessionToken(inviteToken)) : null;
-        const queuedEmail = await enqueueEmail({ email, kind: "registration", invitationId });
-        wakeEmailQueueWorker();
-        const delivery = await waitForEmailQueueDelivery(queuedEmail.id);
-        message = registrationMessageForDelivery(delivery);
-      } else {
-        message = registrationMessageForDelivery(null);
-      }
-      return sendJson(response, 202, { message }), true;
+      const inviteToken = typeof payload.invitationToken === "string" && payload.invitationToken.length <= 200 ? payload.invitationToken : "";
+      const invitationId = inviteToken ? await invitationForRegistration(email, digestSessionToken(inviteToken)) : null;
+      await enqueueEmail({ email, kind: "registration", invitationId });
+      wakeEmailQueueWorker();
+      return sendJson(response, 202, { message: registrationMessageForDelivery(null) }), true;
     }
 
     if (pathname === "/api/auth/register/complete" && method === "POST") {
       const payload = await readJson(request);
       const token = requiredString(payload.token, "token", 20, 200);
-      if (!allowAuthAttempt(request, digestSessionToken(token))) {
+      if (!allowAuthAttempt(request, "register-complete", token)) {
         sendJson(response, 429, { error: "Muitas tentativas. Aguarde um minuto e tente novamente." }, { "Retry-After": "60" });
         return true;
       }
@@ -272,7 +274,7 @@ export async function handleSocialRequest(request, response, url) {
             userId: user.id,
           });
         } catch (error) {
-          console.error("Falha ao registrar conclusão de cadastro nas métricas:", error);
+          console.error("Falha ao registrar conclusão de cadastro nas métricas.", { code: "analytics_write_failed" });
         }
       }
       return sendJson(response, 201, withUser(user, { invitationTribeId: user.invitationTribeId }), { "Set-Cookie": sessionCookie(sessionToken) }), true;
@@ -281,16 +283,13 @@ export async function handleSocialRequest(request, response, url) {
     if (pathname === "/api/auth/password-reset" && method === "POST") {
       const payload = await readJson(request);
       const email = requiredString(payload.email, "e-mail", 3, 254).toLowerCase();
-      if (!allowAuthAttempt(request, email)) {
+      if (!allowAuthAttempt(request, "password-reset", email)) {
         sendJson(response, 429, { error: "Muitas tentativas. Aguarde um minuto e tente novamente." }, { "Retry-After": "60" });
         return true;
       }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw invalid("Informe um e-mail válido.");
-      const existingUser = await getUserByEmail(email);
-      if (existingUser) {
-        await enqueueEmail({ email, kind: "password_reset" });
-        wakeEmailQueueWorker();
-      }
+      await enqueueEmail({ email, kind: "password_reset" });
+      wakeEmailQueueWorker();
       return sendJson(response, 202, {
         message: "Se este e-mail estiver cadastrado, enviaremos um link assim que houver disponibilidade de envio.",
       }), true;
@@ -299,7 +298,7 @@ export async function handleSocialRequest(request, response, url) {
     if (pathname === "/api/auth/password-reset/complete" && method === "POST") {
       const payload = await readJson(request);
       const token = requiredString(payload.token, "token", 20, 200);
-      if (!allowAuthAttempt(request, digestSessionToken(token))) {
+      if (!allowAuthAttempt(request, "password-reset-complete", token)) {
         sendJson(response, 429, { error: "Muitas tentativas. Aguarde um minuto e tente novamente." }, { "Retry-After": "60" });
         return true;
       }
@@ -319,7 +318,7 @@ export async function handleSocialRequest(request, response, url) {
     if (pathname === "/api/auth/login" && method === "POST") {
       const payload = await readJson(request);
       const email = requiredString(payload.email, "e-mail", 3, 254).toLowerCase();
-      if (!allowAuthAttempt(request, email)) {
+      if (!allowAuthAttempt(request, "login", email)) {
         sendJson(response, 429, { error: "Muitas tentativas. Aguarde um minuto e tente novamente." }, { "Retry-After": "60" });
         return true;
       }
@@ -333,7 +332,17 @@ export async function handleSocialRequest(request, response, url) {
       }
       const user = { id: stored.id, name: stored.display_name, email: stored.email };
       const token = createSessionToken();
-      await createSession(user.id, token, new Date(Date.now() + SESSION_IDLE_TTL_SECONDS * 1000));
+      const sessionCreated = await createSessionIfPasswordHashCurrent(
+        user.id,
+        stored.password_hash,
+        token,
+        new Date(Date.now() + SESSION_IDLE_TTL_SECONDS * 1000),
+      );
+      if (!sessionCreated) {
+        const error = new Error("E-mail ou senha incorretos.");
+        error.statusCode = 401;
+        throw error;
+      }
       return sendJson(response, 200, withUser(user), { "Set-Cookie": sessionCookie(token) }), true;
     }
 
@@ -378,7 +387,7 @@ export async function handleSocialRequest(request, response, url) {
     }
     const isPasswordChangeRoute = pathname === "/api/auth/password-change" && method === "POST";
     const allowedAttempt = isPasswordChangeRoute
-      ? allowAuthAttempt(request, `password-change:${user.id}`)
+      ? allowAuthAttempt(request, "password-change", user.id)
       : allowApiAttempt(request, user, method);
     if (!allowedAttempt) {
       sendJson(response, 429, {
@@ -607,9 +616,17 @@ export async function handleSocialRequest(request, response, url) {
         }
         profileVisibility = Object.fromEntries(visibilityFields.map((field) => [field, payload.profileVisibility[field]]));
       }
-      const avatar = Object.hasOwn(payload, "avatar")
-        ? payload.avatar === null ? null : await parseImage(payload.avatar)
-        : undefined;
+      let avatar;
+      if (Object.hasOwn(payload, "avatar")) {
+        if (payload.avatar === null) avatar = null;
+        else {
+          if (typeof payload.avatar === "string" && !allowImageUpload(request, user)) {
+            sendJson(response, 429, { error: "Limite temporário de envio de imagens atingido." }, { "Retry-After": "600" });
+            return true;
+          }
+          avatar = await parseImage(payload.avatar);
+        }
+      }
       const updatedUser = await updateUserProfile(user.id, { name, aboutMe, city, interests, profileVisibility, avatar });
       if (!updatedUser) {
         sendJson(response, 404, { error: "Usuário não encontrado." });
@@ -1008,7 +1025,7 @@ export async function handleSocialRequest(request, response, url) {
     if (membershipMatch && ["POST", "DELETE"].includes(method)) {
       const tribeId = requireUuid(membershipMatch[1], "Tribo");
       const joined = method === "POST";
-      if (joined && !allowAuthAttempt(request, `tribe-join:${tribeId}`)) {
+      if (joined && !allowAuthAttempt(request, "tribe-join", `${user.id}:${tribeId}`)) {
         sendJson(response, 429, { error: "Muitas tentativas. Aguarde um minuto e tente novamente." }, { "Retry-After": "60" });
         return true;
       }
@@ -1040,6 +1057,10 @@ export async function handleSocialRequest(request, response, url) {
         invalidMessage: "Objeto JSON inválido.",
       });
       const body = requiredString(payload.body, "texto", 1, 5000);
+      if (typeof payload.image === "string" && !allowImageUpload(request, user)) {
+        sendJson(response, 429, { error: "Limite temporário de envio de imagens atingido." }, { "Retry-After": "600" });
+        return true;
+      }
       const image = await parseImage(payload.image);
       let pollOptions;
       let pollMultiple = false;
@@ -1245,7 +1266,7 @@ export async function handleSocialRequest(request, response, url) {
   } catch (error) {
     if ((error.statusCode ?? 500) >= 500) {
       if (socialPartnerIntegrationPath) console.error("Falha na operação de autorização social de parceiro:", { code: "social_partner_operation_failed" });
-      else console.error("Falha na API social:", error);
+      else console.error("Falha na API social.", { code: error?.code ?? "social_api_failed", status: error?.statusCode ?? 500 });
     }
     sendJson(response, error.statusCode ?? 500, {
       error: error.statusCode ? error.message : "Não foi possível concluir a operação.",

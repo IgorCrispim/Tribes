@@ -4,7 +4,7 @@ export async function sendRegistrationEmail(email, token, options = {}) {
   const env = options.env ?? process.env;
   const frontendUrl = env.FRONTEND_URL ?? "http://localhost:4317";
   const confirmationUrl = new URL("/cadastro/confirmar", frontendUrl);
-  confirmationUrl.searchParams.set("token", token);
+  confirmationUrl.hash = new URLSearchParams({ token }).toString();
 
   await sendEmail({
     to: email,

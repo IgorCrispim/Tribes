@@ -34,7 +34,7 @@ conforme `backend/PARTNER_API.md` antes de iniciar a nova configuração.
 - Respostas uniformes na solicitação de redefinição de senha, evitando enumeração de e-mails.
 - Validação de `Origin` para requisições que alteram dados.
 - Limites de requisições por conta/token e por usuário autenticado.
-- Cabeçalhos de segurança HTTP e CSP no frontend.
+- Cabeçalhos de segurança HTTP no frontend e backend.
 - Limites de dimensões e quantidade de pixels nas imagens enviadas.
 - Containers de produção não-root, sem serviços de desenvolvimento expostos.
 - CI para testes, lint, build e auditoria de dependências.
@@ -46,3 +46,8 @@ conforme `backend/PARTNER_API.md` antes de iniciar a nova configuração.
 - A política de privacidade por campo do perfil ainda precisa ser implementada.
 - A auditoria automatizada de dependências não substitui revisão de atualizações, imagens Docker e configuração do provedor de nuvem.
 - Testes de integração dependem de PostgreSQL, MailHog e armazenamento configurados; a CI executa testes unitários e pula integrações que não tenham ambiente configurado.
+
+O arquivo local `backend/test/tribes-partner.http` contém uma credencial literal e não
+é versionado. Sua validade e distribuição são desconhecidas; não use nem tente
+revogá-la como parte desta etapa. O proprietário deve verificar sua origem e validade
+no fluxo operacional de credenciais, sem copiar o valor para logs ou relatórios.

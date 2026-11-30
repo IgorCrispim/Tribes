@@ -496,11 +496,36 @@ export async function changeUserPassword(userId, currentPasswordHash, nextPasswo
   }
 }
 
-export async function createSession(userId, token, expiresAt) {
-  await pool.query(
-    "INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
-    [digestSessionToken(token), userId, expiresAt]
-  );
+export async function createSessionIfPasswordHashCurrent(
+  userId,
+  expectedPasswordHash,
+  token,
+  expiresAt,
+  database = pool,
+) {
+  const client = await database.connect();
+  try {
+    await client.query("BEGIN");
+    const account = await client.query(
+      "SELECT id FROM users WHERE id = $1 AND password_hash = $2 FOR SHARE",
+      [userId, expectedPasswordHash],
+    );
+    if (!account.rowCount) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    await client.query(
+      "INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
+      [digestSessionToken(token), userId, expiresAt],
+    );
+    await client.query("COMMIT");
+    return true;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function getSessionUser(token) {
@@ -645,6 +670,13 @@ export async function updateUserProfile(userId, { name, aboutMe, city, interests
 
 async function removeObjectBestEffort(imageKey) {
   try {
+    const referenced = await pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM content_images WHERE image_key = $1
+         UNION ALL
+         SELECT 1 FROM user_profile_images WHERE image_key = $1
+       ) AS referenced`, [imageKey]);
+    if (referenced.rows[0]?.referenced) return;
     await getObjectStorage().deleteObject(imageKey);
   } catch {
     console.warn("Não foi possível remover um objeto R2 substituído ou removido.");
@@ -702,8 +734,12 @@ export async function searchTribes(userId, { query = "", mine = false, managed =
        SELECT 1 FROM tribe_memberships mine
        WHERE mine.tribe_id = t.id AND mine.user_id = $1 AND mine.status = 'active'
      ))
-       AND ($3 = '' OR t.name ILIKE $4 OR t.description ILIKE $4 OR t.category ILIKE $4
-            OR t.city ILIKE $4 OR t.neighborhood ILIKE $4)
+        AND ($3 = '' OR t.name ILIKE $4 OR t.category ILIKE $4 OR t.format ILIKE $4
+             OR ((t.is_private = FALSE OR EXISTS (
+               SELECT 1 FROM tribe_memberships visible_membership
+               WHERE visible_membership.tribe_id = t.id AND visible_membership.user_id = $1
+                 AND visible_membership.status = 'active'
+             )) AND (t.description ILIKE $4 OR t.city ILIKE $4 OR t.neighborhood ILIKE $4)))
        AND ($6::boolean = false OR t.moderator_id = $1)
      GROUP BY t.id
      ORDER BY t.created_at DESC, t.id DESC
@@ -713,13 +749,13 @@ export async function searchTribes(userId, { query = "", mine = false, managed =
   return rows.map((row) => ({
     id: row.id,
     name: row.name,
-    description: row.description,
+    description: row.is_private && !row.is_member && !row.is_moderator ? "" : row.description,
     category: row.category,
     format: row.format,
-    city: row.city,
-    neighborhood: row.neighborhood,
+    city: row.is_private && !row.is_member && !row.is_moderator ? "" : row.city,
+    neighborhood: row.is_private && !row.is_member && !row.is_moderator ? "" : row.neighborhood,
     createdAt: row.created_at,
-    memberCount: row.member_count,
+    memberCount: row.is_private && !row.is_member && !row.is_moderator ? 0 : row.member_count,
     isMember: row.is_member,
     isModerator: row.is_moderator,
     isPrivate: row.is_private,

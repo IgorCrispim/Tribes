@@ -54,7 +54,14 @@ async function processNextEmail() {
     const item = await claimNextEmail();
     if (!item) return "empty";
 
-    if (item.kind === "registration" && await getUserByEmail(item.email)) {
+    const accountExists = ["registration", "password_reset"].includes(item.kind)
+      ? Boolean(await getUserByEmail(item.email))
+      : false;
+    if (item.kind === "password_reset" && !accountExists) {
+      await completeEmailQueueItem(item.id, "skipped");
+      return "skipped";
+    }
+    if (item.kind === "registration" && accountExists) {
       await completeEmailQueueItem(item.id, "skipped");
       return "skipped";
     }
@@ -111,12 +118,12 @@ async function processNextEmail() {
         if (item.kind === "registration") await deleteRegistrationToken(tokenHash);
         else if (item.kind === "password_reset") await deletePasswordResetToken(tokenHash);
         await failEmailQueueItem(item.id, error.message);
-        console.error(`Email da fila ${item.id} rejeitado permanentemente: ${error.message}`);
+        console.error("Email da fila rejeitado permanentemente.", { queueId: item.id, code: providerCode ?? "delivery_failed" });
         return "deferred";
       }
 
       await retryEmailQueueItem(item.id, backoffDelay(item.attempts), error.message);
-      console.error(`Falha temporária no email da fila ${item.id}: ${error.message}`);
+      console.error("Falha temporária no envio de email.", { queueId: item.id, code: providerCode ?? "delivery_failed" });
       return "deferred";
     }
   } finally {
@@ -140,7 +147,7 @@ async function runWorker() {
       }
     } while (["sent", "skipped", "deferred"].includes(result) || rerunRequested);
   } catch (error) {
-    console.error("Falha ao processar a fila de emails:", error);
+    console.error("Falha ao processar a fila de emails.", { code: error?.code ?? "email_queue_failed" });
   } finally {
     workerRunning = false;
     if (rerunRequested) setTimeout(() => void runWorker(), 0);

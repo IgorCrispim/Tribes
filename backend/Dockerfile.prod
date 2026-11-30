@@ -10,6 +10,7 @@ WORKDIR /app
 COPY --from=dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --chown=node:node package*.json ./
 COPY --chown=node:node *.mjs ./
+COPY --chown=node:node partner-openapi.json ./
 COPY --chown=node:node migrations ./migrations
 USER node
 EXPOSE 4000

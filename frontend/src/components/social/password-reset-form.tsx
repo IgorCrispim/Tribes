@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { LoaderCircle } from "lucide-react";
@@ -9,13 +9,23 @@ import { PasswordInput } from "@/components/ui/password-input";
 import { Label } from "@/components/ui/label";
 import { PASSWORD_HINT, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, passwordPolicyError } from "@/lib/password-policy";
 import { ThemeToggle } from "@/components/theme/theme-toggle";
+import { captureUrlSecret } from "@/lib/url-secret.mjs";
 
-export function PasswordResetForm({ token }: { token: string }) {
+export function PasswordResetForm() {
   const router = useRouter();
+  const [token, setToken] = useState("");
+  const [tokenReady, setTokenReady] = useState(false);
   const [password, setPassword] = useState("");
   const [passwordConfirmation, setPasswordConfirmation] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    // The secret exists only in the browser fragment and must be scrubbed immediately.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setToken(captureUrlSecret());
+    setTokenReady(true);
+  }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -54,7 +64,9 @@ export function PasswordResetForm({ token }: { token: string }) {
       <section className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-lg sm:p-8">
         <h1 className="font-heading text-2xl font-extrabold">Redefina sua senha</h1>
         <p className="mt-2 text-sm text-muted-foreground">Escolha uma nova senha para acessar sua conta.</p>
-        {!token ? (
+        {!tokenReady ? (
+          <p role="status" className="mt-6 text-sm text-muted-foreground">Validando o link...</p>
+        ) : !token ? (
           <p role="alert" className="mt-6 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
             O link está incompleto. Solicite um novo link de redefinição.
           </p>

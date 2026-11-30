@@ -13,6 +13,7 @@ import { TribesMark } from "@/components/tribes/tribes-mark";
 import { trackMvpEvent } from "@/lib/mvp-tracker";
 import { getInvitationToken } from "@/lib/invitation-token";
 import { getParticipantClaimSession, onSocialSessionReady } from "@/lib/partner-participant-claim-session";
+import { safeInternalDestination } from "@/lib/safe-next.mjs";
 
 export function AuthForm({ mode }: { mode: "login" | "register" }) {
   const router = useRouter();
@@ -55,8 +56,8 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
         return;
       }
       const params = new URLSearchParams(window.location.search);
-      const next = params.get("next");
-      router.replace(next?.startsWith("/") && !next.startsWith("//")
+      const next = safeInternalDestination(params.get("next"));
+      router.replace(next
         ? next
         : getParticipantClaimSession() ? "/ingressos/resgatar"
           : getInvitationToken() ? "/convite" : "/feed");
@@ -117,9 +118,10 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
           {registering ? "Já tem uma conta? " : "Ainda não tem uma conta? "}
           <Link href={registering ? "/entrar" : "/cadastro"} onClick={event => {
             const next = new URLSearchParams(window.location.search).get("next") ?? "";
-            if (next.startsWith("/") && !next.startsWith("//")) {
+            const destination = safeInternalDestination(next);
+            if (destination) {
               event.preventDefault();
-              router.push(`${registering ? "/entrar" : "/cadastro"}?next=${encodeURIComponent(next)}`);
+              router.push(`${registering ? "/entrar" : "/cadastro"}?next=${encodeURIComponent(destination)}`);
             }
           }} className="font-semibold text-primary hover:underline">
             {registering ? "Entrar" : "Cadastre-se"}

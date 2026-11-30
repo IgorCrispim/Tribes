@@ -958,7 +958,7 @@ export function createPartnerStore(database = pool) {
       externalParticipantId = parseExternalResourceId(externalParticipantId, "participante");
       const claimToken = parsePartnerClaimToken(rawClaimToken);
       const event = (await client.query(
-        `SELECT id, starts_at, ends_at, cancelled_at FROM partner_events
+        `SELECT id, starts_at, ends_at, cancelled_at, max_attendees FROM partner_events
          WHERE partner_id = $1 AND application_id = $2 AND external_event_id = $3 FOR UPDATE`,
         [principal.partnerId, principal.applicationId, externalEventId])).rows[0];
       if (!event) throw notFound();
@@ -981,6 +981,15 @@ export function createPartnerStore(database = pool) {
       const eventEnd = event.ends_at ?? event.starts_at;
       if (event.cancelled_at || eventEnd <= new Date()) {
         throw new PartnerError(409, "event_not_active", "O evento cancelado ou encerrado não aceita novos participantes.");
+      }
+      if (event.max_attendees !== null) {
+        const attendance = (await client.query(
+          `SELECT COUNT(*)::int AS count FROM partner_event_participants
+           WHERE partner_id = $1 AND application_id = $2 AND partner_event_id = $3 AND status = 'active'`,
+          [principal.partnerId, principal.applicationId, event.id])).rows[0].count;
+        if (attendance >= event.max_attendees) {
+          throw new PartnerError(409, "event_full", "O evento atingiu o limite de participantes.");
+        }
       }
       let inserted;
       try { inserted = await client.query(

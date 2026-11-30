@@ -120,6 +120,38 @@ integrationTest("partner event participants require explicit, private-rule-aware
   assert.equal(event.response.status, 201, JSON.stringify(event.data));
   eventId = event.data.event.id;
 
+  const capacityEventId = `capacity-${marker.slice(0, 12)}`;
+  const capacityEvent = await partnerCall("/events", { method: "POST", body: {
+    externalEventId: capacityEventId, externalTribeId: clubId, title: "Capacity test", description: "Capacity contract.",
+    startsAt: "2040-04-06T18:00:00Z", endsAt: "2040-04-06T21:00:00Z", location: "Community hall", maxAttendees: 1,
+  } });
+  assert.equal(capacityEvent.response.status, 201);
+  const firstCapacityToken = claimToken();
+  const firstCapacityPath = `/events/${capacityEventId}/participants/first`;
+  const firstCapacityEntry = await partnerCall(firstCapacityPath, { method: "POST", body: { claimToken: firstCapacityToken } });
+  assert.equal(firstCapacityEntry.response.status, 201);
+  participantIds.push(firstCapacityEntry.data.participant.id);
+  assert.equal((await partnerCall(firstCapacityPath, { method: "POST", body: { claimToken: firstCapacityToken } })).response.status, 200,
+    "retries for the same external participant remain idempotent at capacity");
+  const fullCapacity = await partnerCall(`/events/${capacityEventId}/participants/second`, {
+    method: "POST", body: { claimToken: claimToken() },
+  });
+  assert.equal(fullCapacity.response.status, 409);
+  assert.equal(fullCapacity.data.code, "event_full");
+
+  const concurrentCapacityEventId = `concurrent-${marker.slice(0, 12)}`;
+  const concurrentCapacityEvent = await partnerCall("/events", { method: "POST", body: {
+    externalEventId: concurrentCapacityEventId, externalTribeId: clubId, title: "Concurrent capacity test", description: "Race contract.",
+    startsAt: "2040-04-07T18:00:00Z", endsAt: "2040-04-07T21:00:00Z", location: "Community hall", maxAttendees: 1,
+  } });
+  assert.equal(concurrentCapacityEvent.response.status, 201);
+  const raceResults = await Promise.all(["race-a", "race-b"].map(externalId => partnerCall(
+    `/events/${concurrentCapacityEventId}/participants/${externalId}`, { method: "POST", body: { claimToken: claimToken() } })));
+  assert.deepEqual(raceResults.map(result => result.response.status).sort(), [201, 409]);
+  const concurrentCapacityIds = raceResults.filter(result => result.response.status === 201).map(result => result.data.participant.id);
+  participantIds.push(...concurrentCapacityIds);
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM partner_event_participants WHERE partner_event_id = $1 AND status = 'active'", [concurrentCapacityEvent.data.event.id])).rows[0].count, 1);
+
   const previewLink = await socialCall(`/api/tribes/${socialTribe.id}/partner-links/preview`, {
     cookie: moderator.cookie, method: "POST", body: { applicationId: application.id, externalTribeId: clubId },
   });

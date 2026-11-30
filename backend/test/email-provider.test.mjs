@@ -27,7 +27,7 @@ test("tribe invitation uses the existing provider and safely includes its destin
 });
 
 function getLink(body, path) {
-  const match = body.match(new RegExp(`https?:\\/\\/[^\\s<"]+${path}\\?token=[^\\s<"]+`));
+  const match = body.match(new RegExp(`https?:\\/\\/[^\\s<"]+${path}#token=[^\\s<"]+`));
   assert.ok(match, `email must contain a link to ${path}`);
   return match[0];
 }
@@ -55,13 +55,17 @@ test("MailHog selection routes both auth emails through its SMTP transport", asy
   assert.equal(sent[0].message.from, env.EMAIL_FROM);
   assert.equal(sent[0].message.to, "new@example.test");
   assert.equal(sent[0].message.subject, "Crie sua conta na Tribes");
-  assert.equal(new URL(getLink(sent[0].message.text, "/cadastro/confirmar")).searchParams.get("token"), registrationToken);
+  const registrationUrl = new URL(getLink(sent[0].message.text, "/cadastro/confirmar"));
+  assert.equal(registrationUrl.search, "");
+  assert.equal(new URLSearchParams(registrationUrl.hash.slice(1)).get("token"), registrationToken);
   assert.match(sent[0].message.text, /válido por 24 horas/);
   assert.match(sent[0].message.html, /válido por 24 horas/);
   assert.equal(sent[1].message.from, env.EMAIL_FROM);
   assert.equal(sent[1].message.to, "member@example.test");
   assert.equal(sent[1].message.subject, "Redefina sua senha da Tribes");
-  assert.equal(new URL(getLink(sent[1].message.text, "/senha/redefinir")).searchParams.get("token"), resetToken);
+  const resetUrl = new URL(getLink(sent[1].message.text, "/senha/redefinir"));
+  assert.equal(resetUrl.search, "");
+  assert.equal(new URLSearchParams(resetUrl.hash.slice(1)).get("token"), resetToken);
   assert.match(sent[1].message.text, /válido por 30 minutos/);
 });
 
@@ -96,13 +100,17 @@ test("Resend submits registration and password-reset emails to its HTTPS API", a
   assert.equal(registration.to, "account-owner@example.test");
   assert.equal(registration.subject, "Crie sua conta na Tribes");
   assert.equal("textEncoding" in registration, false);
-  assert.equal(new URL(getLink(registration.text, "/cadastro/confirmar")).searchParams.get("token"), registrationToken);
+  const registrationUrl = new URL(getLink(registration.text, "/cadastro/confirmar"));
+  assert.equal(registrationUrl.search, "");
+  assert.equal(new URLSearchParams(registrationUrl.hash.slice(1)).get("token"), registrationToken);
   const reset = JSON.parse(requests[1].request.body);
   assert.equal(reset.from, env.EMAIL_FROM);
   assert.equal(reset.to, "account-owner@example.test");
   assert.equal(reset.subject, "Redefina sua senha da Tribes");
   assert.equal("textEncoding" in reset, false);
-  assert.equal(new URL(getLink(reset.text, "/senha/redefinir")).searchParams.get("token"), resetToken);
+  const resetUrl = new URL(getLink(reset.text, "/senha/redefinir"));
+  assert.equal(resetUrl.search, "");
+  assert.equal(new URLSearchParams(resetUrl.hash.slice(1)).get("token"), resetToken);
 });
 
 test("Resend failures are clear and do not expose provider responses or credentials", async () => {

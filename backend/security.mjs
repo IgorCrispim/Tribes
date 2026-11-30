@@ -9,8 +9,13 @@ import { promisify } from "node:util";
 const scrypt = promisify(scryptCallback);
 const PASSWORD_KEY_LENGTH = 64;
 
-export const PASSWORD_MIN_LENGTH = 6;
+export const PASSWORD_MIN_LENGTH = 12;
 export const PASSWORD_MAX_LENGTH = 128;
+
+const COMMON_PASSWORDS = new Set([
+  "password", "password123", "123456789012", "qwerty123456", "letmein123456",
+  "welcome123456", "iloveyou123", "admin123456", "senha123456", "senha123456789",
+]);
 
 // Regra para NOVAS senhas (cadastro e redefinição). O login não usa esta regra,
 // para que contas criadas com a política anterior continuem entrando normalmente.
@@ -19,8 +24,7 @@ export function passwordPolicyError(password) {
   if (password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
     return `A senha deve ter entre ${PASSWORD_MIN_LENGTH} e ${PASSWORD_MAX_LENGTH} caracteres.`;
   }
-  if (!/\p{Lu}/u.test(password)) return "A senha deve ter pelo menos uma letra maiúscula.";
-  if (!/[^\p{L}\p{N}\s]/u.test(password)) return "A senha deve ter pelo menos um caractere especial, como ! @ # $ ou -.";
+  if (COMMON_PASSWORDS.has(password.toLowerCase())) return "Escolha uma senha menos comum.";
   return null;
 }
 

@@ -4,7 +4,7 @@ export async function sendPasswordResetEmail(email, token, options = {}) {
   const env = options.env ?? process.env;
   const frontendUrl = env.FRONTEND_URL ?? "http://localhost:4317";
   const resetUrl = new URL("/senha/redefinir", frontendUrl);
-  resetUrl.searchParams.set("token", token);
+  resetUrl.hash = new URLSearchParams({ token }).toString();
 
   await sendEmail({
     to: email,
