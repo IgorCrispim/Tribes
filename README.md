@@ -37,13 +37,17 @@ Landing Page de validação (Smoke Test + Protótipo Interativo) para a rede soc
 ## API de parceiros (B2B2C)
 
 A API server-to-server de parceiros oferece empresas, aplicações, API keys com
-hash, escopos, validade/revogação, status e provisionamento isolado de tribos e
-eventos antes da conta do organizador. Esses recursos não são publicados no feed
-social. Moderadores sociais podem designar membros ativos como organizadores
-humanos de recursos provisionais vinculados; a integração consulta essas
-designações com o escopo `organizer-grants:read`. A capacidade `organizer.manage`
-é somente uma designação para a aplicação e não concede escrita, moderação ou
-ações sociais na Tribes. Veja o provisionamento operacional e contrato em
+hash, escopos, validade/revogação e provisionamento isolado de tribos e eventos.
+`POST /api/v1/partners/tribes` continua criando recursos provisionais. A operação
+separada de provisionamento social envia uma confirmação ao moderador informado;
+somente após a pessoa autenticar a conta do mesmo e-mail e consentir são criadas a
+tribo social, sua membership inicial e o vínculo. Convites de participantes também
+exigem aceite autenticado antes de criar memberships. Moderadores sociais podem
+designar membros ativos como organizadores humanos de recursos provisionais
+vinculados; a integração consulta essas designações com o escopo
+`organizer-grants:read`. A capacidade `organizer.manage` é somente uma designação
+para a aplicação e não concede escrita, moderação ou ações sociais na Tribes. Veja
+o provisionamento operacional e contrato em
 [backend/PARTNER_API.md](backend/PARTNER_API.md) e
 [OpenAPI](backend/partner-openapi.json). As sessões e funcionalidades sociais
 continuam independentes. Os testes completos rodam em ambiente efêmero e isolado

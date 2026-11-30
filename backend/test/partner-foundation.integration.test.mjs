@@ -44,7 +44,7 @@ async function fixture(t) {
 const migrations = new URL("../migrations/", import.meta.url);
 const expiry = () => new Date(Date.now() + 86400000).toISOString();
 const foundationFiles = ["1000_partner_foundation.sql", "1001_partner_audit_integrity.sql"];
-const resourceMigrationFiles = ["1002_partner_resources.sql", "1003_partner_social_tribe_unlink.sql", "1004_partner_event_coordinates.sql", "1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1007_partner_organizer_grants.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1016_partner_admin_key_delivery.sql"];
+const resourceMigrationFiles = ["1002_partner_resources.sql", "1003_partner_social_tribe_unlink.sql", "1004_partner_event_coordinates.sql", "1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1007_partner_organizer_grants.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1016_partner_admin_key_delivery.sql", "1017_partner_social_provisioning.sql"];
 const partnerMigrationFiles = [...foundationFiles, ...resourceMigrationFiles];
 async function applyFoundation(pool) {
   for (const file of foundationFiles) await pool.query(await readFile(new URL(file, migrations), "utf8"));
@@ -805,6 +805,25 @@ migrationIntegrationTest("1014 transfers function ownership through the Neon mem
     admin_audit_select: false,
   });
 
+  const socialProvisioningMigration = {
+    name: "1017_partner_social_provisioning.sql",
+    sql: await readFile(new URL("1017_partner_social_provisioning.sql", migrations), "utf8"),
+  };
+  await runMigrations({ pool, migrations: [socialProvisioningMigration] });
+  const socialProvisioningGrants = (await pool.query(`
+    SELECT has_table_privilege('tribes_app', to_regclass(format('%I.partner_social_tribe_provision_requests', $1::text)), 'SELECT') AS provision_select,
+           has_table_privilege('tribes_app', to_regclass(format('%I.partner_social_tribe_provision_requests', $1::text)), 'INSERT') AS provision_insert,
+           has_table_privilege('tribes_app', to_regclass(format('%I.partner_social_provision_previews', $1::text)), 'DELETE') AS provision_preview_delete,
+           has_table_privilege('tribes_app', to_regclass(format('%I.partner_social_member_invitations', $1::text)), 'UPDATE') AS member_invite_update,
+           has_table_privilege('tribes_app', to_regclass(format('%I.partner_social_invitation_previews', $1::text)), 'DELETE') AS member_preview_delete,
+           has_table_privilege('tribes_app', to_regclass(format('%I.partner_social_email_rate_limits', $1::text)), 'INSERT') AS rate_limit_insert,
+           has_table_privilege('tribes_app', to_regclass(format('%I.schema_migrations', $1::text)), 'SELECT') AS ledger_select
+  `, [schema])).rows[0];
+  assert.deepEqual(socialProvisioningGrants, {
+    provision_select: true, provision_insert: true, provision_preview_delete: true,
+    member_invite_update: true, member_preview_delete: true, rate_limit_insert: true, ledger_select: false,
+  });
+
   const tribesApp = await runtimePool.connect();
   try {
     assert.deepEqual((await tribesApp.query("SELECT current_user, session_user")).rows[0], {
@@ -847,6 +866,7 @@ runtimeRoleIntegrationTest("runtime tombstone access is non-owner INSERT-only an
   const targets = await assertMatchingDatabaseTargets(runtimePool, pool);
   await assertAppliedMigrationsVisible(pool, targets.runtime.schema, [
     "1012_repair_partner_claim_hash_function.sql", "1016_partner_admin_key_delivery.sql",
+    "1017_partner_social_provisioning.sql",
   ]);
   await assert.rejects(
     runtimePool.query(`SELECT name FROM ${quoteIdentifier(targets.runtime.schema)}.schema_migrations LIMIT 1`),
@@ -970,7 +990,7 @@ integrationTest("foundation migration preserves existing social records and supp
 integrationTest("consent migration refuses to bless a legacy social link without moderator evidence", async t => {
   const { pool } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql") &&
-    !["1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql", "1016_partner_admin_key_delivery.sql"].includes(name)).sort();
+    !["1005_partner_social_link_consent.sql", "1006_partner_social_link_delete_audit.sql", "1008_partner_event_participants.sql", "1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql", "1016_partner_admin_key_delivery.sql", "1017_partner_social_provisioning.sql"].includes(name)).sort();
   for (const file of files) await pool.query(await readFile(new URL(file, migrations), "utf8"));
   const user = (await pool.query(
     "INSERT INTO users (display_name, email, password_hash) VALUES ('Legacy moderator', 'legacy-link@example.test', 'test-only') RETURNING id")).rows[0];
@@ -995,7 +1015,7 @@ integrationTest("consent migration refuses to bless a legacy social link without
 integrationTest("migrations 1009/1010 upgrade populated participant data and roll back atomically", async t => {
   const { pool } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql") &&
-    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql", "1016_partner_admin_key_delivery.sql"].includes(name)).sort();
+    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql", "1016_partner_admin_key_delivery.sql", "1017_partner_social_provisioning.sql"].includes(name)).sort();
   for (const file of files) await pool.query(await readFile(new URL(file, migrations), "utf8"));
 
   const marker = randomUUID();
@@ -1152,7 +1172,7 @@ integrationTest("migrations 1009/1010 upgrade populated participant data and rol
 integrationTest("1011 repairs a populated database that recorded the strict 1009 preview-hash constraint", async t => {
   const { pool, schema } = await fixture(t);
   const files = (await readdir(migrations)).filter(name => name.endsWith(".sql") &&
-    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql", "1016_partner_admin_key_delivery.sql"].includes(name)).sort();
+    !["1009_partner_participant_secret_retention.sql", "1010_partner_event_retention_anchor.sql", "1011_partner_preview_secret_nullability.sql", "1012_repair_partner_claim_hash_function.sql", "1013_migration_content_checksums.sql", "1014_partner_claim_hash_function_owner.sql", "1015_partner_runtime_grants.sql", "1016_partner_admin_key_delivery.sql", "1017_partner_social_provisioning.sql"].includes(name)).sort();
   for (const file of files) await pool.query(await readFile(new URL(file, migrations), "utf8"));
 
   const marker = randomUUID();

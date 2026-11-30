@@ -20,6 +20,8 @@ import { EmailDeliveryError } from "./email-provider.mjs";
 import { sendRegistrationEmail } from "./registration-email.mjs";
 import { sendPasswordResetEmail } from "./password-reset-email.mjs";
 import { sendTribeInvitationEmail } from "./tribe-invitation-email.mjs";
+import { sendPartnerSocialMemberInvitationEmail, sendPartnerSocialProvisionEmail } from "./partner-social-email.mjs";
+import { partnerStore } from "./partner-store.mjs";
 
 const REGISTRATION_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -68,14 +70,27 @@ async function processNextEmail() {
 
     const token = randomBytes(32).toString("base64url");
     const tokenHash = digestSessionToken(token);
-    const expiresAt = new Date(Date.now() + (
-      item.kind === "registration" ? REGISTRATION_TOKEN_TTL_MS : PASSWORD_RESET_TOKEN_TTL_MS
-    ));
+    const ttl = item.kind === "registration" ? REGISTRATION_TOKEN_TTL_MS
+      : item.kind === "password_reset" ? PASSWORD_RESET_TOKEN_TTL_MS : 7 * 24 * 60 * 60 * 1000;
+    const expiresAt = new Date(Date.now() + ttl);
 
     let invitation;
+    let partnerSocialEmail;
     if (item.kind === "tribe_invitation") {
       invitation = await prepareInvitationEmail(item.invitation_id, tokenHash);
       if (!invitation) { await completeEmailQueueItem(item.id, "skipped"); return "skipped"; }
+    } else if (item.kind === "partner_social_moderator_confirmation") {
+      partnerSocialEmail = await partnerStore.preparePartnerSocialProvisionEmail({
+        requestId: item.partner_social_provision_id, generation: item.delivery_generation,
+        tokenHash, expiresAt,
+      });
+      if (!partnerSocialEmail) { await completeEmailQueueItem(item.id, "skipped"); return "skipped"; }
+    } else if (item.kind === "partner_social_member_invitation") {
+      partnerSocialEmail = await partnerStore.preparePartnerSocialMemberInvitationEmail({
+        invitationId: item.partner_social_invitation_id, generation: item.delivery_generation,
+        tokenHash, expiresAt,
+      });
+      if (!partnerSocialEmail) { await completeEmailQueueItem(item.id, "skipped"); return "skipped"; }
     } else if (item.kind === "registration") {
       const created = await createRegistrationToken({ email: item.email, tokenHash, expiresAt, invitationId: item.invitation_id, queueId: item.id });
       if (!created) {
@@ -95,8 +110,14 @@ async function processNextEmail() {
         await sendRegistrationEmail(item.email, token);
       } else if (item.kind === "password_reset") {
         await sendPasswordResetEmail(item.email, token);
-      } else {
+      } else if (item.kind === "tribe_invitation") {
         await sendTribeInvitationEmail(invitation.email, token, invitation.inviter_name, invitation.tribe_name);
+      } else if (item.kind === "partner_social_moderator_confirmation") {
+        await sendPartnerSocialProvisionEmail(item.email, token, partnerSocialEmail.partnerName,
+          partnerSocialEmail.applicationName, partnerSocialEmail.tribeName);
+      } else {
+        await sendPartnerSocialMemberInvitationEmail(item.email, token, partnerSocialEmail.partnerName,
+          partnerSocialEmail.applicationName, partnerSocialEmail.tribeName, partnerSocialEmail.eventTitle);
       }
       await completeEmailQueueItem(item.id);
       return "sent";
@@ -117,6 +138,13 @@ async function processNextEmail() {
       if (error instanceof EmailDeliveryError && !error.retryable) {
         if (item.kind === "registration") await deleteRegistrationToken(tokenHash);
         else if (item.kind === "password_reset") await deletePasswordResetToken(tokenHash);
+        else if (item.kind.startsWith("partner_social_")) {
+          await partnerStore.clearPartnerSocialEmailToken({
+            kind: item.kind,
+            resourceId: item.partner_social_provision_id ?? item.partner_social_invitation_id,
+            generation: item.delivery_generation,
+          });
+        }
         await failEmailQueueItem(item.id, error.message);
         console.error("Email da fila rejeitado permanentemente.", { queueId: item.id, code: providerCode ?? "delivery_failed" });
         return "deferred";

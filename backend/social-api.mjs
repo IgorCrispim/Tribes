@@ -203,7 +203,14 @@ export async function handleSocialRequest(request, response, url) {
   const socialParticipantPath = pathname === "/api/partner-participants/preview" ||
     pathname === "/api/partner-participants/confirm" || pathname === "/api/me/partner-participants" ||
     /^\/api\/me\/partner-participants\/[^/]+(?:\/join-tribe)?$/.test(pathname);
-  const socialPartnerIntegrationPath = socialPartnerLinkPath || socialPartnerGrantPath || socialParticipantPath;
+  const socialProvisioningPath = pathname === "/api/partner-social-provisionings/preview" ||
+    pathname === "/api/partner-social-provisionings/confirm" ||
+    pathname === "/api/partner-social-provisionings/decline";
+  const socialMemberInvitationPath = pathname === "/api/partner-social-invitations/preview" ||
+    pathname === "/api/partner-social-invitations/confirm" ||
+    pathname === "/api/partner-social-invitations/decline";
+  const socialPartnerIntegrationPath = socialPartnerLinkPath || socialPartnerGrantPath || socialParticipantPath ||
+    socialProvisioningPath || socialMemberInvitationPath;
   const routeKnown = pathname.startsWith("/api/auth/") || pathname === "/api/maps-config" ||
     pathname === "/api/profile" || /^\/api\/users\/[^/]+\/(?:profile|avatar)$/.test(pathname) ||
     pathname === "/api/dm/users" || pathname === "/api/dm/conversations" || /^\/api\/dm\/conversations\/[^/]+(?:\/messages)?$/.test(pathname) ||
@@ -379,7 +386,7 @@ export async function handleSocialRequest(request, response, url) {
       if (publicTribeMatch && method === "GET") {
         sendJson(response, 404, { error: "Tribo não encontrada." });
       } else {
-        sendJson(response, 401, socialPartnerLinkPath || socialParticipantPath
+        sendJson(response, 401, socialPartnerIntegrationPath
           ? { error: "Sessão social necessária.", code: "social_session_required" }
           : { error: "Autenticação necessária." });
       }
@@ -394,6 +401,81 @@ export async function handleSocialRequest(request, response, url) {
         error: "Muitas requisições. Aguarde um minuto e tente novamente.",
         ...(socialPartnerIntegrationPath ? { code: "rate_limit_exceeded" } : {}),
       }, { "Retry-After": "60" });
+      return true;
+    }
+
+    if (socialProvisioningPath) {
+      if (method !== "POST") {
+        sendJson(response, 405, { error: "Método não permitido.", code: "method_not_allowed" }, { Allow: "POST" });
+        return true;
+      }
+      const payload = await readJson(request, { maxSize: 16 * 1024, requireObject: true });
+      const token = requiredString(payload.token ?? payload.confirmationToken, "token", 43, 43);
+      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw invalid("Token de confirmação inválido.");
+      if (pathname.endsWith("/preview")) {
+        if (Object.keys(payload).some(key => key !== "token")) throw invalid("Objeto JSON inválido.");
+        const preview = await partnerStore.previewPartnerSocialProvision({
+          sessionToken: readCookie(request, SESSION_COOKIE), userId: user.id, rawToken: token,
+        });
+        sendJson(response, 200, preview);
+        return true;
+      }
+      if (pathname.endsWith("/decline")) {
+        if (Object.keys(payload).some(key => key !== "confirmationToken")) throw invalid("Objeto JSON inválido.");
+        const result = await partnerStore.declinePartnerSocialProvision({
+          sessionToken: readCookie(request, SESSION_COOKIE), userId: user.id, confirmationToken: token,
+        });
+        sendJson(response, 200, result);
+        return true;
+      }
+      if (Object.keys(payload).some(key => !["confirmationToken", "confirmPrivateSharing", "password", "passwordConfirmation"].includes(key)) ||
+          (payload.confirmPrivateSharing !== undefined && typeof payload.confirmPrivateSharing !== "boolean")) {
+        throw invalid("Objeto JSON inválido.");
+      }
+      let passwordHash = null;
+      if (payload.password !== undefined || payload.passwordConfirmation !== undefined) {
+        if (typeof payload.password !== "string" || !payload.password.trim() || payload.password.length > 128 ||
+            typeof payload.passwordConfirmation !== "string" || payload.password !== payload.passwordConfirmation) {
+          throw invalid("A senha da tribo e sua confirmação são obrigatórias e devem coincidir.");
+        }
+        passwordHash = await hashPassword(payload.password);
+      }
+      const result = await partnerStore.confirmPartnerSocialProvision({
+        sessionToken: readCookie(request, SESSION_COOKIE), userId: user.id,
+        confirmationToken: token, confirmPrivateSharing: payload.confirmPrivateSharing === true, passwordHash,
+      });
+      sendJson(response, result.created === false ? 200 : 201, result);
+      return true;
+    }
+
+    if (socialMemberInvitationPath) {
+      if (method !== "POST") {
+        sendJson(response, 405, { error: "Método não permitido.", code: "method_not_allowed" }, { Allow: "POST" });
+        return true;
+      }
+      const payload = await readJson(request, { maxSize: 4096, requireObject: true });
+      const token = requiredString(payload.token ?? payload.confirmationToken, "token", 43, 43);
+      if (!/^[A-Za-z0-9_-]{43}$/.test(token) || Object.keys(payload).some(key => !["token", "confirmationToken"].includes(key))) {
+        throw invalid("Objeto JSON inválido.");
+      }
+      if (pathname.endsWith("/preview")) {
+        const preview = await partnerStore.preparePartnerSocialInvitationPreview({
+          sessionToken: readCookie(request, SESSION_COOKIE), userId: user.id, rawToken: token,
+        });
+        sendJson(response, 200, preview);
+        return true;
+      }
+      if (pathname.endsWith("/decline")) {
+        const result = await partnerStore.declinePartnerSocialInvitation({
+          sessionToken: readCookie(request, SESSION_COOKIE), userId: user.id, confirmationToken: token,
+        });
+        sendJson(response, 200, result);
+        return true;
+      }
+      const result = await partnerStore.confirmPartnerSocialInvitation({
+        sessionToken: readCookie(request, SESSION_COOKIE), userId: user.id, confirmationToken: token,
+      });
+      sendJson(response, result.joined ? 201 : 200, result);
       return true;
     }
 

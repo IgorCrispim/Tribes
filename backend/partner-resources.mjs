@@ -72,6 +72,38 @@ export function parsePartnerTribe(value, { externalTribeId, creating = false } =
   return tribe;
 }
 
+export function parsePartnerSocialTribe(value) {
+  objectWithKeys(value, ["externalTribeId", "name", "description", "category", "format", "city", "neighborhood", "moderatorEmail", "isPrivate"]);
+  const tribe = parsePartnerTribe({
+    externalTribeId: value.externalTribeId,
+    name: value.name,
+    description: value.description,
+    category: value.category,
+    format: value.format,
+    city: value.city,
+    neighborhood: value.neighborhood,
+  }, { creating: true });
+  if (typeof value.moderatorEmail !== "string") throw partnerInvalid("Informe o e-mail do moderador inicial.");
+  const moderatorEmail = value.moderatorEmail.trim().toLowerCase();
+  if (moderatorEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(moderatorEmail)) {
+    throw partnerInvalid("Informe um e-mail válido para o moderador inicial.");
+  }
+  if (typeof value.isPrivate !== "boolean") throw partnerInvalid("Informe se a tribo será privada.");
+  return { ...tribe, moderatorEmail, isPrivate: value.isPrivate };
+}
+
+export function parsePartnerSocialInvitation(value) {
+  objectWithKeys(value, ["externalParticipantId", "externalInvitationId", "email"]);
+  const externalParticipantId = externalId(value.externalParticipantId, "participante");
+  const externalInvitationId = externalId(value.externalInvitationId, "convite");
+  if (typeof value.email !== "string") throw partnerInvalid("Informe o e-mail do participante.");
+  const email = value.email.trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw partnerInvalid("Informe um e-mail válido para o participante.");
+  }
+  return { externalParticipantId, externalInvitationId, email };
+}
+
 export function parsePartnerEvent(value, { creating = false } = {}) {
   const keys = ["externalTribeId", "title", "description", "startsAt", "endsAt", "location", "lat", "lon", "cost", "maxAttendees"];
   if (creating) keys.push("externalEventId");

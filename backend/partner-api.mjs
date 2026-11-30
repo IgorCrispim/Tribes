@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { readJson, sendJson } from "./http-utils.mjs";
 import { PartnerError, readPartnerBearer } from "./partner-security.mjs";
-import { parsePartnerEvent, parsePartnerTribe, parsePartnerParticipant, parseExternalResourceId } from "./partner-resources.mjs";
+import {
+  parsePartnerEvent, parsePartnerTribe, parsePartnerParticipant,
+  parsePartnerSocialTribe, parsePartnerSocialInvitation, parseExternalResourceId,
+} from "./partner-resources.mjs";
 import { partnerStore } from "./partner-store.mjs";
+import { wakeEmailQueueWorker } from "./email-queue-worker.mjs";
 
 const prefix = "/api/v1/partners";
 const routeNotFound = () => ({ status: 404, code: "route_not_found", error: "Rota de integração não encontrada." });
@@ -28,7 +32,23 @@ function externalPathId(encoded, label) {
 function resolveRoute(pathname, method) {
   if (pathname === `${prefix}/status`) return { kind: "status", scopes: ["status:read"], allow: "GET" };
   if (pathname === `${prefix}/tribes`) return { kind: "tribes", scopes: ["organizers:write"], allow: "POST" };
+  if (pathname === `${prefix}/social-tribes`) return { kind: "socialTribes", scopes: ["organizers:write", "moderators:write"], allow: "POST" };
   if (pathname === `${prefix}/events`) return { kind: "events", scopes: ["events:write"], allow: "POST" };
+  const socialProvision = pathname.match(new RegExp(`^${prefix}/social-tribes/([^/]+)(?:/(resend|cancel))?$`));
+  if (socialProvision) return {
+    kind: "socialProvision", id: socialProvision[1], action: socialProvision[2] ?? "status",
+    scopes: socialProvision[2] === "status" || !socialProvision[2]
+      ? ["organizers:write", "moderators:read"] : ["organizers:write", "moderators:write"],
+    allow: socialProvision[2] === "resend" ? "POST" : socialProvision[2] === "cancel" ? "DELETE" : "GET",
+  };
+  const socialInvitationResend = pathname.match(new RegExp(`^${prefix}/events/([^/]+)/tribe-invitations/([^/]+)/resend$`));
+  if (socialInvitationResend) return { kind: "socialInvitationResend", eventId: socialInvitationResend[1], invitationId: socialInvitationResend[2], scopes: ["invitations:write"], allow: "POST" };
+  const socialInvitation = pathname.match(new RegExp(`^${prefix}/events/([^/]+)/tribe-invitations(?:/([^/]+))?$`));
+  if (socialInvitation) return {
+    kind: "socialInvitation", eventId: socialInvitation[1], invitationId: socialInvitation[2],
+    scopes: method === "GET" ? ["moderators:read"] : ["invitations:write"],
+    allow: socialInvitation[2] ? "GET, DELETE" : "POST",
+  };
   const organizerGrants = pathname.match(new RegExp(`^${prefix}/tribes/([^/]+)/organizer-grants$`));
   if (organizerGrants) return { kind: "organizerGrants", id: organizerGrants[1], scopes: ["organizer-grants:read"], allow: "GET" };
   const eventCancel = pathname.match(new RegExp(`^${prefix}/events/([^/]+)/cancel$`));
@@ -100,6 +120,10 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
       let validatedBody;
       if (route?.kind === "tribes" && request.method === "POST") {
         validatedBody = parsePartnerTribe(await readPartnerJson(request), { creating: true });
+      } else if (route?.kind === "socialTribes" && request.method === "POST") {
+        validatedBody = parsePartnerSocialTribe(await readPartnerJson(request));
+      } else if (route?.kind === "socialInvitation" && request.method === "POST") {
+        validatedBody = parsePartnerSocialInvitation(await readPartnerJson(request));
       } else if (route?.kind === "tribe" && request.method === "PATCH") {
         validatedBody = parsePartnerTribe(await readPartnerJson(request), { externalTribeId: externalPathId(route.id, "tribo") });
       } else if (route?.kind === "events" && request.method === "POST") {
@@ -129,6 +153,42 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
           if (request.method !== "POST") return methodNotAllowed(route.allow);
           const result = await store.createPartnerTribe(client, principal, validatedBody);
           return { status: result.created ? 201 : 200, data: result };
+        }
+        if (route.kind === "socialTribes") {
+          if (request.method !== "POST") return methodNotAllowed(route.allow);
+          const result = await store.createPartnerSocialTribeProvision(client, principal, validatedBody);
+          return { status: result.created ? 202 : 200, data: result };
+        }
+        if (route.kind === "socialProvision") {
+          if (route.action === "status") {
+            if (request.method !== "GET") return methodNotAllowed(route.allow);
+            return { status: 200, data: await store.getPartnerSocialTribeProvision(client, principal, externalPathId(route.id, "tribo")) };
+          }
+          if (route.action === "resend") {
+            if (request.method !== "POST") return methodNotAllowed(route.allow);
+            const result = await store.resendPartnerSocialTribeConfirmation(client, principal, externalPathId(route.id, "tribo"));
+            return { status: 202, data: result };
+          }
+          if (request.method !== "DELETE") return methodNotAllowed(route.allow);
+          return { status: 200, data: await store.cancelPartnerSocialTribeProvision(client, principal, externalPathId(route.id, "tribo")) };
+        }
+        if (route.kind === "socialInvitation") {
+          const externalEventId = externalPathId(route.eventId, "evento");
+          if (!route.invitationId) {
+            if (request.method !== "POST") return methodNotAllowed(route.allow);
+            const result = await store.createPartnerSocialMemberInvitation(client, principal, externalEventId, validatedBody);
+            return { status: result.created ? 202 : 200, data: result };
+          }
+          const externalInvitationId = externalPathId(route.invitationId, "convite");
+          if (request.method === "GET") return { status: 200, data: await store.getPartnerSocialMemberInvitation(client, principal, externalEventId, externalInvitationId) };
+          if (request.method !== "DELETE") return methodNotAllowed(route.allow);
+          return { status: 200, data: await store.cancelPartnerSocialMemberInvitation(client, principal, externalEventId, externalInvitationId) };
+        }
+        if (route.kind === "socialInvitationResend") {
+          if (request.method !== "POST") return methodNotAllowed(route.allow);
+          const result = await store.resendPartnerSocialMemberInvitation(client, principal,
+            externalPathId(route.eventId, "evento"), externalPathId(route.invitationId, "convite"));
+          return { status: 202, data: result };
         }
         if (route.kind === "tribe") {
           if (!(["GET", "PATCH"].includes(request.method))) return methodNotAllowed(route.allow);
@@ -186,7 +246,10 @@ export function createPartnerRequestHandler({ store = partnerStore, authLimiter 
         return routeNotFound();
       });
       if (result.error) fail(result.status, result.code, result.error, result.headers);
-      else sendJson(response, result.status, result.data);
+      else {
+        if (result.data?.emailQueued) wakeEmailQueueWorker();
+        sendJson(response, result.status, result.data);
+      }
     } catch (error) {
         if (error instanceof PartnerError) {
         if (error.statusCode === 401) authLimiter.record(ip);

@@ -66,6 +66,13 @@ confere que o runtime enxerga o ledger e valida a função, seu `SECURITY DEFINE
 migration. Linhas antigas recebem `NULL` (não é possível comprovar retroativamente
 qual conteúdo foi executado); arquivos aplicados a partir da 1013 guardam seu hash e
 uma alteração posterior do mesmo arquivo impede o startup, exigindo nova migration.
+`1017_partner_social_provisioning.sql` adiciona solicitações pendentes de criação
+social, prévias de confirmação, convites individuais vinculados a participantes,
+limites por aplicação/destinatário e novos tipos da fila transacional de e-mail.
+Também instala triggers para cancelar convites ainda pendentes quando o evento, o
+participante ou o vínculo social se torna inelegível e concede à role runtime apenas
+os privilégios DML necessários às novas tabelas. A migration não altera as já
+aplicadas; sua execução em produção depende do processo de deploy autorizado.
 
 Cada arquivo SQL e sua linha em `schema_migrations` são aplicados na mesma transação,
 sob advisory lock. Blocos `DO` e múltiplas instruções de um arquivo são enviados
@@ -369,12 +376,15 @@ da empresa/aplicação e a interseção entre escopos da aplicação e da creden
 Escopos conhecidos: `status:read`, `events:read`, `events:write`,
 `organizers:write`, `moderators:read`, `moderators:write`, `participants:write`,
 `invitations:write` e `organizer-grants:read`. `organizers:write` continua limitado
-aos recursos provisionais de tribos; `events:read`/`events:write` consultam e
-alteram eventos provisionais. `organizer-grants:read` é um escopo separado para
-consultar designações humanas. `participants:write` cria/cancela registros de
-ingressos e renova segredos de resgate; não permite ler participantes. O escopo
-`invitations:write` permanece reservado e não concede acesso às rotas sociais de
-convites.
+aos recursos do parceiro e é exigido junto de `moderators:write` para solicitar o
+provisionamento social. O e-mail é um seletor; nenhuma membership ou moderação é
+ativada sem a confirmação humana autenticada. `moderators:read` consulta somente o
+estado do pedido; `moderators:write` solicita, reenvia ou cancela um pedido pendente,
+mas não transfere a moderação de uma tribo ativa. `invitations:write` cria, reenvia e
+cancela convites individuais para participantes. `events:read`/`events:write`
+consultam e alteram eventos provisionais. `organizer-grants:read` consulta
+designações humanas. `participants:write` cria/cancela registros de ingressos e
+renova segredos de resgate; não permite ler participantes nem envia e-mail.
 
 ## Tribos e eventos provisionais
 
@@ -387,12 +397,20 @@ Essas credenciais não autenticam as rotas sociais de consentimento listadas aba
 |---|---|---|
 | `POST /api/v1/partners/tribes` | `organizers:write` | Cria ou recupera tribo por parceiro, aplicação e identificador externo |
 | `GET /api/v1/partners/tribes/{externalTribeId}` | `organizers:write` | Consulta recurso da aplicação autenticada |
-| `PATCH /api/v1/partners/tribes/{externalTribeId}` | `organizers:write` | Atualiza tribo provisional; tribo social vinculada é somente leitura |
+| `PATCH /api/v1/partners/tribes/{externalTribeId}` | `organizers:write` | Atualiza tribo provisional; bloqueado enquanto o provisionamento social estiver pendente e somente leitura após o vínculo |
+| `POST /api/v1/partners/social-tribes` | `organizers:write` + `moderators:write` | Cria/recupera o recurso provisional e solicita a criação social por `externalTribeId`; resposta fica pendente de confirmação por e-mail |
+| `GET /api/v1/partners/social-tribes/{externalTribeId}` | `organizers:write` + `moderators:read` | Consulta estado sem revelar o e-mail do moderador |
+| `POST /api/v1/partners/social-tribes/{externalTribeId}/resend` | `organizers:write` + `moderators:write` | Reenvia confirmação e invalida o token anterior |
+| `DELETE /api/v1/partners/social-tribes/{externalTribeId}/cancel` | `organizers:write` + `moderators:write` | Cancela pedido pendente; não altera tribo social ativada |
 | `GET /api/v1/partners/tribes/{externalTribeId}/organizer-grants` | `organizer-grants:read` | Lista designações ativas apenas enquanto vínculo social e membership do beneficiário estiverem ativos |
 | `POST /api/v1/partners/events` | `events:write` | Cria/recupera evento por idempotência |
 | `GET /api/v1/partners/events/{externalEventId}` | `events:read` | Consulta somente evento pertencente à aplicação autenticada |
 | `PATCH /api/v1/partners/events/{externalEventId}` | `events:write` | Atualiza dados; com participantes, datas só podem ser remarcadas antes do término |
-| `POST /api/v1/partners/events/{externalEventId}/cancel` | `events:write` | Cancela o evento terminalmente; idempotente; bloqueia novos registros, resgates e entradas baseadas no evento |
+| `POST /api/v1/partners/events/{externalEventId}/cancel` | `events:write` | Cancela o evento terminalmente; idempotente; bloqueia novos registros e resgates e cancela convites sociais pendentes; memberships aceitas permanecem |
+| `POST /api/v1/partners/events/{externalEventId}/tribe-invitations` | `invitations:write` | Cria convite individual para um participante, apenas com tribo e vínculo social ativos |
+| `GET /api/v1/partners/events/{externalEventId}/tribe-invitations/{externalInvitationId}` | `moderators:read` | Consulta estado sem retornar o e-mail do convidado |
+| `POST /api/v1/partners/events/{externalEventId}/tribe-invitations/{externalInvitationId}/resend` | `invitations:write` | Reenvia convite pendente/expirado e invalida o token anterior |
+| `DELETE /api/v1/partners/events/{externalEventId}/tribe-invitations/{externalInvitationId}` | `invitations:write` | Cancela convite pendente; não remove membership aceita |
 | `POST /api/v1/partners/events/{externalEventId}/participants/{externalParticipantId}` | `participants:write` | Cria/recupera uma inscrição ou ingresso com segredo de resgate opaco |
 | `PUT /api/v1/partners/events/{externalEventId}/participants/{externalParticipantId}/claim-token` | `participants:write` | Renova o segredo; validade de sete dias; segredo anterior deixa de valer |
 | `DELETE /api/v1/partners/events/{externalEventId}/participants/{externalParticipantId}` | `participants:write` | Cancela o ingresso terminalmente; idempotente |
@@ -427,7 +445,76 @@ Eventos associam-se a tribos da mesma aplicação por `externalTribeId`. Para us
 tribo social existente, o parceiro primeiro provisiona sua tribo e então o
 moderador aprova o vínculo na sessão social. Criar/atualizar recursos provisionais
 não escreve em `feed_items`, `tribe_events`, participações, notificações ou
-convites. A Etapa 3 não publica nem sincroniza recursos sociais.
+convites. O fluxo separado de provisionamento social abaixo exige consentimento do
+moderador antes de criar a tribo social.
+
+### Provisionamento social e moderação inicial
+
+`POST /api/v1/partners/tribes` mantém exatamente o contrato provisional anterior.
+Para solicitar a tribo social, a integração usa `POST /api/v1/partners/social-tribes`,
+enviando os mesmos campos de tribo, mais `moderatorEmail` e `isPrivate`. A operação
+cria/recupera o recurso provisional correspondente a esse `externalTribeId`; payloads
+divergentes para a mesma identidade retornam `409 identity_conflict`.
+
+O pedido fica `pending_confirmation`. A API enfileira um e-mail para o endereço
+informado, inclusive quando a pessoa já possui conta. O link leva o token no
+fragmento da URL e expira em sete dias. O moderador entra na conta de mesmo e-mail ou
+conclui o cadastro padrão da Tribes e então revisa parceiro, aplicação, dados da
+tribo e privacidade. Para tribos privadas, precisa consentir explicitamente com o
+compartilhamento de metadados e definir a senha da tribo; a senha da conta é
+independente.
+
+Somente a confirmação autenticada cria, numa única transação, a linha social em
+`tribes`, a membership ativa inicial, o vínculo `partner_tribes.social_tribe_id` e
+o histórico de consentimento. `created_by`, `moderator_id` e `authorized_by` são o
+usuário real que confirmou. A solicitação/auditoria identifica separadamente o
+parceiro, a aplicação e a chave de origem. O token é aleatório, armazenado somente
+como hash, de uso único e vinculado ao endereço confirmado. Reenvios rotacionam o
+token; cancelamento e expiração invalidam tokens e filas pendentes.
+
+Estados: `pending_confirmation` → `confirmed`, `declined`, `expired` ou `cancelled`.
+Uma confirmação repetida pelo mesmo usuário é idempotente; um usuário diferente não
+pode consumi-la. Após a ativação, `PATCH /api/v1/partners/tribes/{externalTribeId}`
+retorna `409 linked_tribe_read_only`: dados sociais só são atualizados pelo
+moderador nas rotas sociais. Enquanto o pedido estiver pendente, a edição provisional
+retorna `409 social_provision_pending`. Não existe operação Partner que altere o
+moderador de uma tribo ativa; transferência exige o fluxo próprio de governança
+social, não uma atualização de dados.
+
+### Convites de membros por participante
+
+O registro original de ingresso continua sem aceitar e-mail ou UUID Tribes. Depois
+do registro de participante, o parceiro envia um convite individual em
+`POST /api/v1/partners/events/{externalEventId}/tribe-invitations`, com
+`externalParticipantId`, `externalInvitationId` e e-mail. É necessário evento e
+participante ativos e vínculo social ativo da tribo. Cada convite é idempotente por
+parceiro, aplicação, evento e identificador externo, e envia um e-mail tanto para contas existentes quanto para quem
+precisa cadastrar-se.
+
+O destinatário autentica ou cria a conta com o mesmo e-mail, revisa parceiro, evento
+e tribo, e aceita. Só então a API social cria/reativa a membership. Recusar não cria
+membership. Os endpoints sociais `/api/partner-social-invitations/preview`,
+`/confirm` e `/decline` usam a sessão Tribes; a API key do parceiro não pode aceitar
+por um usuário. Os tokens são de uso único, armazenados em hash, expiram em sete dias
+e são invalidados no reenvio.
+
+O envio inicial e cada reenvio contam para os limites persistentes de **3 mensagens
+por destinatário por aplicação por hora** e **100 por aplicação por hora**. Limites são
+serializados no banco para não serem ultrapassados por chamadas concorrentes. Uma
+resposta `429 invitation_rate_limit` inclui `Retry-After`.
+
+Cancelar o evento ou o registro individual cancela convites ainda pendentes e
+invalida seus tokens. Se o e-mail já estiver em processamento, o aceite ainda é
+revalidado e rejeitado após o cancelamento. Memberships aceitas permanecem ativas;
+cancelamento de evento ou ingresso não remove membros da tribo. Reenvio ou
+cancelamento de convite nunca muda o moderador.
+
+Solicitações e convites são gravados junto com seus jobs na fila persistente de
+e-mail. O worker envia após o commit, usa locks `SKIP LOCKED` e retry com backoff;
+entrega é pelo menos uma vez, então podem ocorrer e-mails duplicados, mas só o token
+da geração atual pode ser consumido. E-mails terminais são removidos da fila após
+30 dias e os endereços nos registros sociais são apagados após 90 dias; estados e
+auditoria sem o endereço permanecem.
 
 ### Participantes, ingressos e consentimento social
 
@@ -719,15 +806,19 @@ revogação, rotação, idempotência concorrente, conflitos, propriedade por ap
 prévia não reutilizável, consentimento por moderador, privacidade, revogação,
 histórico, grants humanos, isolamento entre parceiros/aplicações, revogação do
 vínculo sem revogação do grant, membership encerrada, exclusão de tribo, limites
-de escopo e ausência de publicações ou alterações sociais por grants provisionais.
+de escopo, grants da role runtime e ausência de publicações ou alterações sociais
+por grants provisionais. Provisionamento social cobre confirmação por e-mail,
+cadastro da conta correspondente, privacidade, escopos, idempotência, reenvio,
+convites por participante, aceite autenticado, limites de frequência e cancelamento
+de evento/participante sem remover memberships já aceitas.
 Participantes também cobrem consumo do segredo somente na confirmação, idempotência
 por usuário/desafio, regras de tribo privada, cancelamento global/individual,
 reparenting bloqueado, ausência de membership automática, não remoção de membros,
 isolamento entre aplicações e anonimização após retenção.
 
-## Próximas etapas
+## Limites do fluxo
 
-Publicação/sincronização social, descoberta pública e outbox permanecem fora da
-Etapa 4. `invitations:write` continua reservado; parceiros não criam convites
-sociais. Grants humanos permanecem independentes do ingresso e dos fluxos de
-membership.
+Eventos do parceiro continuam fora do feed social e não são publicados/sincronizados
+como `tribe_events`. O provisionamento social cria a tribo e permite convites
+individuais; não altera automaticamente o moderador após a ativação. `organizer.manage`
+continua independente da membership, do convite e do ingresso.

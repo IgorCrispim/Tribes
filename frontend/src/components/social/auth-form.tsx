@@ -13,6 +13,7 @@ import { TribesMark } from "@/components/tribes/tribes-mark";
 import { trackMvpEvent } from "@/lib/mvp-tracker";
 import { getInvitationToken } from "@/lib/invitation-token";
 import { getParticipantClaimSession, onSocialSessionReady } from "@/lib/partner-participant-claim-session";
+import { getPartnerSocialInvitationToken, getPartnerSocialProvisionToken } from "@/lib/partner-social-session";
 import { safeInternalDestination } from "@/lib/safe-next.mjs";
 
 export function AuthForm({ mode }: { mode: "login" | "register" }) {
@@ -30,9 +31,11 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
   }, [registering]);
 
   useEffect(() => {
-    if (!getParticipantClaimSession()) return;
+    if (!getParticipantClaimSession() && !getPartnerSocialProvisionToken() && !getPartnerSocialInvitationToken()) return;
     return onSocialSessionReady(() => {
-      router.replace("/ingressos/resgatar");
+      router.replace(getParticipantClaimSession() ? "/ingressos/resgatar"
+        : getPartnerSocialProvisionToken() ? "/tribos/parceiro/confirmar"
+          : "/convite-parceiro");
       router.refresh();
     });
   }, [router]);
@@ -60,7 +63,9 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
       router.replace(next
         ? next
         : getParticipantClaimSession() ? "/ingressos/resgatar"
-          : getInvitationToken() ? "/convite" : "/feed");
+          : getPartnerSocialProvisionToken() ? "/tribos/parceiro/confirmar"
+            : getPartnerSocialInvitationToken() ? "/convite-parceiro"
+              : getInvitationToken() ? "/convite" : "/feed");
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : "Tente novamente.");
     } finally {
@@ -93,6 +98,9 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
         </p>
         {registrationRequested && getParticipantClaimSession() && <p role="status" className="mt-3 rounded-xl bg-muted/60 px-3 py-2 text-sm text-muted-foreground">
           Depois de confirmar o cadastro no e-mail, volte para esta aba. O resgate será retomado automaticamente.
+        </p>}
+        {registrationRequested && (getPartnerSocialProvisionToken() || getPartnerSocialInvitationToken()) && <p role="status" className="mt-3 rounded-xl bg-muted/60 px-3 py-2 text-sm text-muted-foreground">
+          Depois de confirmar o cadastro no e-mail, volte para esta aba para concluir a confirmação da tribo ou aceitar o convite.
         </p>}
         {!registrationRequested && <form onSubmit={handleSubmit} className="mt-6 space-y-4">
           <div className="space-y-1.5">

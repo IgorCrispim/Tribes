@@ -11,6 +11,7 @@ import { PASSWORD_HINT, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, passwordPolicy
 import { ThemeToggle } from "@/components/theme/theme-toggle";
 import { clearInvitationToken, getInvitationToken } from "@/lib/invitation-token";
 import { getParticipantClaimSession, notifySocialSessionReady } from "@/lib/partner-participant-claim-session";
+import { getPartnerSocialInvitationToken, getPartnerSocialProvisionToken } from "@/lib/partner-social-session";
 import { captureUrlSecret } from "@/lib/url-secret.mjs";
 
 export function RegistrationConfirmationForm() {
@@ -55,6 +56,16 @@ export function RegistrationConfirmationForm() {
       notifySocialSessionReady();
       if (getParticipantClaimSession()) {
         router.replace("/ingressos/resgatar");
+        router.refresh();
+        return;
+      }
+      if (getPartnerSocialProvisionToken()) {
+        router.replace("/tribos/parceiro/confirmar");
+        router.refresh();
+        return;
+      }
+      if (getPartnerSocialInvitationToken()) {
+        router.replace("/convite-parceiro");
         router.refresh();
         return;
       }

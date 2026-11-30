@@ -3,7 +3,7 @@
   "info": {
     "title": "Tribes Partner API",
     "version": "1.0.0",
-    "description": "API Tribes para integrações server-to-server e fluxos sociais relacionados. Para parceiros, use HTTPS e envie a API key no cabeçalho Authorization: Bearer. As rotas de parceiro não aceitam chamadas originadas de navegadores nem parâmetros de consulta. Cada operação informa o escopo necessário; os escopos efetivos são a interseção entre os escopos da chave e da aplicação. Recursos provisionais permanecem fora do feed social. As rotas de consentimento social são separadas e exigem sessão Tribes de um moderador autorizado."
+    "description": "API Tribes para integrações server-to-server e fluxos sociais relacionados. Para parceiros, use HTTPS e envie a API key no cabeçalho Authorization: Bearer. As rotas de parceiro não aceitam chamadas originadas de navegadores nem parâmetros de consulta. Cada operação informa o escopo necessário; os escopos efetivos são a interseção entre os escopos da chave e da aplicação. POST /tribes continua provisional. O provisionamento social específico permanece pendente até o moderador confirmar por e-mail e autenticar a conta correspondente. Convites de membros exigem aceite autenticado. Atualização de dados sociais e transferência de moderação não são operações da API do parceiro."
   },
   "servers": [{ "url": "/", "description": "Host atual da instalação Tribes" }],
   "paths": {
@@ -44,6 +44,50 @@
         }
       }
     },
+    "/api/v1/partners/social-tribes": {
+      "post": {
+        "operationId": "requestSocialTribeProvisioning",
+        "summary": "Solicitar criação de tribo social com moderador confirmado por e-mail",
+        "description": "Exige organizers:write e moderators:write. Cria ou recupera o recurso provisional sem alterar POST /tribes e enfileira confirmação individual para moderatorEmail. A tribo social e a membership inicial só são criadas depois que a pessoa autentica a conta correspondente ao e-mail e confirma os dados. Para tribo privada, a pessoa define a senha e consente com o compartilhamento exibido.",
+        "security": [{ "partnerApiKey": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialTribeProvisionInput" } } } },
+        "responses": {
+          "202": { "description": "Solicitação pendente e confirmação enfileirada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialTribeProvisionResult" } } } },
+          "200": { "description": "Solicitação idempotente já existente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialTribeProvisionResult" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/Error" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" }
+        }
+      }
+    },
+    "/api/v1/partners/social-tribes/{externalTribeId}": {
+      "parameters": [{ "$ref": "#/components/parameters/ExternalTribeId" }],
+      "get": {
+        "operationId": "getSocialTribeProvisioningStatus", "summary": "Consultar estado do provisionamento social",
+        "description": "Exige organizers:write e moderators:read. Não retorna moderatorEmail nem dados pessoais.",
+        "security": [{ "partnerApiKey": [] }],
+        "responses": { "200": { "description": "Estado do provisionamento", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialTribeProvisionResult" } } } }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
+      }
+    },
+    "/api/v1/partners/social-tribes/{externalTribeId}/resend": {
+      "parameters": [{ "$ref": "#/components/parameters/ExternalTribeId" }],
+      "post": {
+        "operationId": "resendSocialTribeProvisioningConfirmation", "summary": "Reenviar confirmação pendente",
+        "description": "Exige organizers:write e moderators:write. Rotaciona o token anterior; limite de até 3 mensagens por destinatário por hora e 100 por aplicação por hora.",
+        "security": [{ "partnerApiKey": [] }],
+        "responses": { "202": { "description": "Novo envio enfileirado" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
+      }
+    },
+    "/api/v1/partners/social-tribes/{externalTribeId}/cancel": {
+      "parameters": [{ "$ref": "#/components/parameters/ExternalTribeId" }],
+      "delete": {
+        "operationId": "cancelSocialTribeProvisioning", "summary": "Cancelar provisionamento social ainda pendente",
+        "description": "Exige organizers:write e moderators:write. Não remove tribo social já ativada nem altera moderador.",
+        "security": [{ "partnerApiKey": [] }],
+        "responses": { "200": { "description": "Cancelado ou já cancelado" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
+      }
+    },
     "/api/v1/partners/tribes/{externalTribeId}": {
       "parameters": [{ "$ref": "#/components/parameters/ExternalTribeId" }],
       "get": {
@@ -53,7 +97,7 @@
       },
       "patch": {
         "operationId": "updatePartnerTribe", "summary": "Atualizar tribo provisional",
-        "description": "Exige organizers:write e recebe a representação editável completa. Uma tribo social vinculada é somente leitura pela API do parceiro.",
+        "description": "Exige organizers:write e recebe a representação editável completa. Durante pedido social pendente retorna 409; após ativação, os dados sociais são somente leitura para o parceiro e só podem ser atualizados por um moderador Tribes. Não transfere moderação.",
         "security": [{ "partnerApiKey": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerTribeUpdate" } } } },
         "responses": { "200": { "description": "Tribo atualizada", "headers": { "X-Request-Id": { "$ref": "#/components/headers/RequestId" } }, "content": { "application/json": { "schema": { "type": "object", "required": ["tribe"], "properties": { "tribe": { "$ref": "#/components/schemas/PartnerTribe" } } } } } }, "400": { "$ref": "#/components/responses/Error" }, "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Error" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
@@ -104,9 +148,42 @@
       "post": {
         "operationId": "cancelPartnerEvent",
         "summary": "Cancelar terminalmente um evento provisional",
-        "description": "Exige events:write. A repetição é idempotente. Impede novos registros, resgates e entradas futuras baseadas no evento; não remove memberships existentes nem altera o feed social.",
+        "description": "Exige events:write. A repetição é idempotente. Impede novos registros, resgates e entradas futuras baseadas no evento, cancela convites sociais individuais ainda pendentes e não remove memberships já aceitas nem altera o feed social.",
         "security": [{ "partnerApiKey": [] }],
         "responses": { "200": { "description": "Evento cancelado ou já cancelado", "headers": { "X-Request-Id": { "$ref": "#/components/headers/RequestId" } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerEventCancellation" } } } }, "400": { "$ref": "#/components/responses/Error", "description": "`invalid_payload`: parâmetros de consulta não são aceitos." }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" }, "503": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/partners/events/{externalEventId}/tribe-invitations": {
+      "parameters": [{ "$ref": "#/components/parameters/ExternalEventId" }],
+      "post": {
+        "operationId": "createPartnerSocialMemberInvitation", "summary": "Convidar individualmente um participante para a tribo social do evento",
+        "description": "Exige invitations:write. Requer participante ativo e vínculo social ativo do evento. O convite não cria membership até o destinatário aceitar autenticado na conta correspondente ao e-mail. Idempotente por (externalEventId, externalInvitationId); até 3 envios por destinatário/aplicação/hora e 100 por aplicação/hora.",
+        "security": [{ "partnerApiKey": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationInput" } } } },
+        "responses": { "202": { "description": "Convite enfileirado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationResult" } } } }, "200": { "description": "Convite idempotente existente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationResult" } } } }, "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Error" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
+      }
+    },
+    "/api/v1/partners/events/{externalEventId}/tribe-invitations/{externalInvitationId}": {
+      "parameters": [{ "$ref": "#/components/parameters/ExternalEventId" }, { "$ref": "#/components/parameters/ExternalInvitationId" }],
+      "get": {
+        "operationId": "getPartnerSocialMemberInvitation", "summary": "Consultar estado de um convite individual",
+        "security": [{ "partnerApiKey": [] }],
+        "responses": { "200": { "description": "Estado do convite", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationResult" } } } }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
+      },
+      "delete": {
+        "operationId": "cancelPartnerSocialMemberInvitation", "summary": "Cancelar convite individual pendente",
+        "description": "Exige invitations:write. Não remove a membership se o convite já tiver sido aceito.",
+        "security": [{ "partnerApiKey": [] }],
+        "responses": { "200": { "description": "Cancelado ou já cancelado" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
+      }
+    },
+    "/api/v1/partners/events/{externalEventId}/tribe-invitations/{externalInvitationId}/resend": {
+      "parameters": [{ "$ref": "#/components/parameters/ExternalEventId" }, { "$ref": "#/components/parameters/ExternalInvitationId" }],
+      "post": {
+        "operationId": "resendPartnerSocialMemberInvitation", "summary": "Reenviar convite individual pendente",
+        "description": "Exige invitations:write. Rotaciona e invalida o token anterior, sujeito aos limites por destinatário e aplicação.",
+        "security": [{ "partnerApiKey": [] }],
+        "responses": { "202": { "description": "Novo envio enfileirado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationResult" } } } }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
       }
     },
     "/api/v1/partners/events/{externalEventId}/participants/{externalParticipantId}": {
@@ -156,6 +233,59 @@
         "security": [{ "socialSession": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerParticipantClaimConfirmInput" } } } },
         "responses": { "200": { "description": "Associação criada ou confirmação idempotente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerParticipantClaimResult" } } } }, "400": { "$ref": "#/components/responses/SocialError" }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "413": { "$ref": "#/components/responses/SocialPayloadTooLarge" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" }, "429": { "$ref": "#/components/responses/SocialRateLimited" } }
+      }
+    },
+    "/api/partner-social-provisionings/preview": {
+      "post": {
+        "operationId": "previewPartnerSocialTribeProvision", "summary": "Pré-visualizar solicitação de criação social",
+        "description": "Exige sessão Tribes do moderador e token enviado ao moderatorEmail. A conta precisa usar o mesmo e-mail; a prévia não cria recursos nem consome o token de e-mail.",
+        "security": [{ "socialSession": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialProvisionPreviewInput" } } } },
+        "responses": { "200": { "description": "Dados para revisão e token de confirmação curto", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialProvisionPreview" } } } }, "400": { "$ref": "#/components/responses/SocialError" }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "429": { "$ref": "#/components/responses/SocialRateLimited" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" } }
+      }
+    },
+    "/api/partner-social-provisionings/confirm": {
+      "post": {
+        "operationId": "confirmPartnerSocialTribeProvision", "summary": "Confirmar criação da tribo social e vínculo",
+        "description": "Exige a mesma sessão e prévia. Cria a tribo social, a membership do moderador e o vínculo com o parceiro em uma transação. A pessoa confirmadora vira created_by e moderator_id; a integração fica registrada como origem separada. Para tribos privadas exige confirmPrivateSharing e senha definida pela pessoa.",
+        "security": [{ "socialSession": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialProvisionConfirmInput" } } } },
+        "responses": { "201": { "description": "Tribo social criada e vinculada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialProvisionConfirmResult" } } } }, "200": { "description": "Confirmação idempotente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialProvisionConfirmResult" } } } }, "400": { "$ref": "#/components/responses/SocialError" }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "429": { "$ref": "#/components/responses/SocialRateLimited" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" } }
+      }
+    },
+    "/api/partner-social-provisionings/decline": {
+      "post": {
+        "operationId": "declinePartnerSocialTribeProvision", "summary": "Recusar solicitação de criação social",
+        "description": "Exige a mesma sessão, conta correspondente ao moderatorEmail e prévia. A solicitação fica terminalmente recusada; o parceiro pode iniciar outro pedido com novo externalTribeId.",
+        "security": [{ "socialSession": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialConfirmationInput" } } } },
+        "responses": { "200": { "description": "Solicitação recusada", "content": { "application/json": { "schema": { "type": "object", "required": ["declined", "changed"], "properties": { "declined": { "type": "boolean" }, "changed": { "type": "boolean" } } } } } }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "429": { "$ref": "#/components/responses/SocialRateLimited" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" } }
+      }
+    },
+    "/api/partner-social-invitations/preview": {
+      "post": {
+        "operationId": "previewPartnerSocialInvitation", "summary": "Pré-visualizar convite individual de parceiro",
+        "description": "Exige sessão da conta correspondente ao e-mail convidado. Não cria membership.",
+        "security": [{ "socialSession": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationPreviewInput" } } } },
+        "responses": { "200": { "description": "Dados do convite e token de confirmação curto", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationPreview" } } } }, "400": { "$ref": "#/components/responses/SocialError" }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "429": { "$ref": "#/components/responses/SocialRateLimited" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" } }
+      }
+    },
+    "/api/partner-social-invitations/confirm": {
+      "post": {
+        "operationId": "acceptPartnerSocialInvitation", "summary": "Aceitar convite e ativar membership",
+        "description": "Exige a mesma sessão e prévia, e revalida evento, participante, vínculo e e-mail. Membership ativa somente após o aceite autenticado. Cancelar o evento ou participante cancela convites pendentes; memberships já aceitas permanecem.",
+        "security": [{ "socialSession": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialConfirmationInput" } } } },
+        "responses": { "201": { "description": "Membership criada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationConfirmResult" } } } }, "200": { "description": "Aceite idempotente ou membership já existente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationConfirmResult" } } } }, "400": { "$ref": "#/components/responses/SocialError" }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "429": { "$ref": "#/components/responses/SocialRateLimited" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" } }
+      }
+    },
+    "/api/partner-social-invitations/decline": {
+      "post": {
+        "operationId": "declinePartnerSocialInvitation", "summary": "Recusar convite individual",
+        "security": [{ "socialSession": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialConfirmationInput" } } } },
+        "responses": { "200": { "description": "Convite recusado", "content": { "application/json": { "schema": { "type": "object", "required": ["declined", "changed"], "properties": { "declined": { "type": "boolean" }, "changed": { "type": "boolean" } } } } } }, "401": { "$ref": "#/components/responses/SocialError" }, "404": { "$ref": "#/components/responses/SocialError" }, "409": { "$ref": "#/components/responses/SocialError" }, "429": { "$ref": "#/components/responses/SocialRateLimited" }, "405": { "$ref": "#/components/responses/SocialMethodNotAllowed" } }
       }
     },
     "/api/me/partner-participants": {
@@ -306,6 +436,7 @@
       "ExternalTribeId": { "name": "externalTribeId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
       "ExternalEventId": { "name": "externalEventId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
       "ExternalParticipantId": { "name": "externalParticipantId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
+      "ExternalInvitationId": { "name": "externalInvitationId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
       "SocialTribeId": { "name": "tribeId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
       "ParticipantId": { "name": "participantId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
       "SocialApplicationId": { "name": "applicationId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
@@ -323,8 +454,8 @@
     },
     "schemas": {
       "Scope": { "type": "string", "enum": ["status:read", "events:read", "events:write", "organizers:write", "moderators:read", "moderators:write", "participants:write", "invitations:write", "organizer-grants:read"] },
-      "Error": { "type": "object", "additionalProperties": false, "required": ["error", "code", "requestId"], "properties": { "error": { "type": "string" }, "code": { "type": "string", "enum": ["invalid_payload", "invalid_credentials", "insufficient_scope", "server_to_server_only", "route_not_found", "resource_not_found", "participant_not_found", "identity_conflict", "linked_tribe_read_only", "event_has_participants", "event_schedule_locked", "event_cancelled", "event_not_active", "event_full", "participant_cancelled", "participant_already_claimed", "claim_token_conflict", "method_not_allowed", "rate_limit_exceeded", "authentication_rate_limit", "partner_api_unavailable"] }, "requestId": { "type": "string", "format": "uuid" } } },
-      "SocialError": { "type": "object", "additionalProperties": false, "required": ["error", "code"], "properties": { "error": { "type": "string" }, "code": { "type": "string", "enum": ["social_session_required", "invalid_payload", "tribe_not_found", "resource_not_found", "beneficiary_not_active_member", "partner_application_not_found", "partner_application_disabled", "partner_application_scope_missing", "social_link_exists", "social_link_preview_expired", "social_link_preview_changed", "private_tribe_consent_required", "social_link_integrity_error", "participant_not_found", "participant_claim_invalid", "participant_preview_expired", "participant_preview_changed", "participant_already_claimed", "participant_not_eligible", "private_tribe_access_denied", "method_not_allowed", "rate_limit_exceeded", "social_link_operation_failed", "social_partner_operation_failed"] } } },
+      "Error": { "type": "object", "additionalProperties": false, "required": ["error", "code", "requestId"], "properties": { "error": { "type": "string" }, "code": { "type": "string", "enum": ["invalid_payload", "invalid_credentials", "insufficient_scope", "server_to_server_only", "route_not_found", "resource_not_found", "participant_not_found", "identity_conflict", "linked_tribe_read_only", "social_provision_pending", "social_link_exists", "social_provision_not_pending", "social_provision_already_confirmed", "social_provision_confirmation_invalid", "social_provision_preview_expired", "social_provision_preview_changed", "social_link_required", "invitation_not_pending", "invitation_rate_limit", "membership_already_active", "event_has_participants", "event_schedule_locked", "event_cancelled", "event_not_active", "event_full", "participant_cancelled", "participant_already_claimed", "claim_token_conflict", "method_not_allowed", "rate_limit_exceeded", "authentication_rate_limit", "partner_api_unavailable"] }, "requestId": { "type": "string", "format": "uuid" } } },
+      "SocialError": { "type": "object", "additionalProperties": false, "required": ["error", "code"], "properties": { "error": { "type": "string" }, "code": { "type": "string", "enum": ["social_session_required", "invalid_payload", "tribe_not_found", "resource_not_found", "beneficiary_not_active_member", "partner_application_not_found", "partner_application_disabled", "partner_application_scope_missing", "social_link_exists", "social_link_preview_expired", "social_link_preview_changed", "private_tribe_consent_required", "social_provision_confirmation_invalid", "social_provision_preview_expired", "social_provision_preview_changed", "partner_invitation_invalid", "partner_invitation_preview_expired", "partner_invitation_changed", "social_link_integrity_error", "participant_not_found", "participant_claim_invalid", "participant_preview_expired", "participant_preview_changed", "participant_already_claimed", "participant_not_eligible", "private_tribe_access_denied", "method_not_allowed", "rate_limit_exceeded", "social_link_operation_failed", "social_partner_operation_failed"] } } },
       "SocialPartnerLinkPreviewInput": { "type": "object", "additionalProperties": false, "required": ["applicationId", "externalTribeId"], "properties": { "applicationId": { "type": "string", "format": "uuid" }, "externalTribeId": { "type": "string", "minLength": 1, "maxLength": 128 } } },
       "SocialPartnerLinkPreview": { "type": "object", "additionalProperties": false, "required": ["confirmationToken", "expiresAt", "partner", "application", "partnerTribe", "socialTribe"], "properties": { "confirmationToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }, "expiresAt": { "type": "string", "format": "date-time" }, "partner": { "type": "object", "required": ["id", "slug", "name"], "properties": { "id": { "type": "string", "format": "uuid" }, "slug": { "type": "string" }, "name": { "type": "string" } } }, "application": { "type": "object", "required": ["id", "slug", "name"], "properties": { "id": { "type": "string", "format": "uuid" }, "slug": { "type": "string" }, "name": { "type": "string" } } }, "partnerTribe": { "type": "object", "required": ["id", "externalTribeId", "name"], "properties": { "id": { "type": "string", "format": "uuid" }, "externalTribeId": { "type": "string" }, "name": { "type": "string" } } }, "socialTribe": { "type": "object", "required": ["id", "name", "isPrivate"], "properties": { "id": { "type": "string", "format": "uuid" }, "name": { "type": "string" }, "isPrivate": { "type": "boolean" } } } } },
       "SocialPartnerLinkConfirmInput": { "type": "object", "additionalProperties": false, "required": ["confirmationToken"], "properties": { "confirmationToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }, "confirmPrivateSharing": { "type": "boolean" } } },
@@ -343,6 +474,20 @@
       "PartnerTribeUpdate": { "type": "object", "additionalProperties": false, "required": ["name", "description", "category", "format", "city"], "properties": { "name": { "type": "string", "minLength": 2, "maxLength": 80 }, "description": { "type": "string", "minLength": 2, "maxLength": 1000 }, "category": { "type": "string", "minLength": 2, "maxLength": 60 }, "format": { "type": "string", "enum": ["Presencial", "Híbrido", "Online"] }, "city": { "type": "string", "minLength": 2, "maxLength": 100 }, "neighborhood": { "type": "string", "maxLength": 100 } } },
       "PartnerTribe": { "type": "object", "additionalProperties": false, "required": ["id", "externalTribeId", "name", "description", "category", "format", "city", "neighborhood", "linkedToSocialTribe", "createdAt", "updatedAt"], "properties": { "id": { "type": "string", "format": "uuid" }, "externalTribeId": { "type": "string" }, "name": { "type": "string" }, "description": { "type": "string" }, "category": { "type": "string" }, "format": { "type": "string" }, "city": { "type": "string" }, "neighborhood": { "type": "string" }, "linkedToSocialTribe": { "type": "boolean" }, "createdAt": { "type": "string", "format": "date-time" }, "updatedAt": { "type": "string", "format": "date-time" } } },
       "PartnerTribeResult": { "type": "object", "required": ["tribe", "created"], "properties": { "tribe": { "$ref": "#/components/schemas/PartnerTribe" }, "created": { "type": "boolean" } } },
+      "PartnerSocialTribeProvisionInput": { "type": "object", "additionalProperties": false, "required": ["externalTribeId", "name", "description", "category", "format", "city", "moderatorEmail", "isPrivate"], "properties": { "externalTribeId": { "type": "string", "minLength": 1, "maxLength": 128 }, "name": { "type": "string", "minLength": 2, "maxLength": 80 }, "description": { "type": "string", "minLength": 2, "maxLength": 1000 }, "category": { "type": "string", "minLength": 2, "maxLength": 60 }, "format": { "type": "string", "enum": ["Presencial", "Híbrido", "Online"] }, "city": { "type": "string", "minLength": 2, "maxLength": 100 }, "neighborhood": { "type": "string", "maxLength": 100 }, "moderatorEmail": { "type": "string", "format": "email", "maxLength": 254 }, "isPrivate": { "type": "boolean" } } },
+      "PartnerSocialTribeProvision": { "type": "object", "additionalProperties": false, "required": ["id", "externalTribeId", "status", "isPrivate", "confirmationExpiresAt", "socialTribeId", "createdAt", "updatedAt", "confirmedAt"], "properties": { "id": { "type": "string", "format": "uuid" }, "externalTribeId": { "type": "string" }, "status": { "type": "string", "enum": ["pending_confirmation", "confirmed", "declined", "expired", "cancelled"] }, "isPrivate": { "type": "boolean" }, "confirmationExpiresAt": { "type": ["string", "null"], "format": "date-time" }, "socialTribeId": { "type": ["string", "null"], "format": "uuid" }, "createdAt": { "type": "string", "format": "date-time" }, "updatedAt": { "type": "string", "format": "date-time" }, "confirmedAt": { "type": ["string", "null"], "format": "date-time" } } },
+      "PartnerSocialTribeProvisionResult": { "type": "object", "required": ["provision"], "properties": { "provision": { "$ref": "#/components/schemas/PartnerSocialTribeProvision" }, "created": { "type": "boolean" }, "emailQueued": { "type": "boolean" } } },
+      "PartnerSocialInvitationInput": { "type": "object", "additionalProperties": false, "required": ["externalParticipantId", "externalInvitationId", "email"], "properties": { "externalParticipantId": { "type": "string", "minLength": 1, "maxLength": 128 }, "externalInvitationId": { "type": "string", "minLength": 1, "maxLength": 128 }, "email": { "type": "string", "format": "email", "maxLength": 254 } } },
+      "PartnerSocialInvitation": { "type": "object", "additionalProperties": false, "required": ["id", "externalInvitationId", "externalEventId", "externalParticipantId", "status", "expiresAt", "createdAt", "acceptedAt"], "properties": { "id": { "type": "string", "format": "uuid" }, "externalInvitationId": { "type": "string" }, "externalEventId": { "type": "string" }, "externalParticipantId": { "type": "string" }, "status": { "type": "string", "enum": ["pending", "accepted", "declined", "expired", "cancelled"] }, "expiresAt": { "type": ["string", "null"], "format": "date-time" }, "createdAt": { "type": "string", "format": "date-time" }, "acceptedAt": { "type": ["string", "null"], "format": "date-time" } } },
+      "PartnerSocialInvitationResult": { "type": "object", "required": ["invitation"], "properties": { "invitation": { "$ref": "#/components/schemas/PartnerSocialInvitation" }, "created": { "type": "boolean" }, "emailQueued": { "type": "boolean" } } },
+      "PartnerSocialProvisionPreviewInput": { "type": "object", "additionalProperties": false, "required": ["token"], "properties": { "token": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" } } },
+      "PartnerSocialProvisionPreview": { "type": "object", "required": ["confirmationToken", "expiresAt", "partner", "application", "tribe"], "properties": { "confirmationToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }, "expiresAt": { "type": "string", "format": "date-time" }, "partner": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } }, "application": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } }, "tribe": { "type": "object", "required": ["externalTribeId", "name", "description", "category", "format", "city", "neighborhood", "isPrivate"], "properties": { "externalTribeId": { "type": "string" }, "name": { "type": "string" }, "description": { "type": "string" }, "category": { "type": "string" }, "format": { "type": "string" }, "city": { "type": "string" }, "neighborhood": { "type": "string" }, "isPrivate": { "type": "boolean" } } } } },
+      "PartnerSocialProvisionConfirmInput": { "type": "object", "additionalProperties": false, "required": ["confirmationToken"], "properties": { "confirmationToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }, "confirmPrivateSharing": { "type": "boolean" }, "password": { "type": "string", "maxLength": 128 }, "passwordConfirmation": { "type": "string", "maxLength": 128 } } },
+      "PartnerSocialProvisionConfirmResult": { "type": "object", "required": ["provisioned", "created", "socialTribeId", "authorizedAt"], "properties": { "provisioned": { "type": "boolean" }, "created": { "type": "boolean" }, "socialTribeId": { "type": "string", "format": "uuid" }, "tribeName": { "type": "string" }, "linkId": { "type": "string", "format": "uuid" }, "authorizedAt": { "type": "string", "format": "date-time" } } },
+      "PartnerSocialInvitationPreviewInput": { "type": "object", "additionalProperties": false, "required": ["token"], "properties": { "token": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" } } },
+      "PartnerSocialConfirmationInput": { "type": "object", "additionalProperties": false, "required": ["confirmationToken"], "properties": { "confirmationToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" } } },
+      "PartnerSocialInvitationPreview": { "type": "object", "required": ["confirmationToken", "expiresAt", "partner", "application", "event", "tribe"], "properties": { "confirmationToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }, "expiresAt": { "type": "string", "format": "date-time" }, "partner": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } }, "application": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } }, "event": { "type": "object", "required": ["title"], "properties": { "title": { "type": "string" } } }, "tribe": { "type": "object", "required": ["id", "name"], "properties": { "id": { "type": "string", "format": "uuid" }, "name": { "type": "string" } } } } },
+      "PartnerSocialInvitationConfirmResult": { "type": "object", "required": ["isMember", "joined", "tribeId", "tribeName"], "properties": { "isMember": { "type": "boolean" }, "joined": { "type": "boolean" }, "tribeId": { "type": "string", "format": "uuid" }, "tribeName": { "type": "string" } } },
       "PartnerParticipantInput": { "type": "object", "additionalProperties": false, "required": ["claimToken"], "properties": { "claimToken": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "32 bytes gerados por CSPRNG pelo parceiro. A Tribes armazena somente SHA-256; não registrar o valor em logs." } } },
       "PartnerParticipant": { "type": "object", "additionalProperties": false, "required": ["id", "externalParticipantId", "event", "status", "createdAt", "updatedAt"], "properties": { "id": { "type": "string", "format": "uuid" }, "externalParticipantId": { "type": "string" }, "event": { "type": "object", "required": ["externalEventId", "title"], "properties": { "externalEventId": { "type": "string" }, "title": { "type": "string" } } }, "status": { "type": "string", "enum": ["active", "cancelled"] }, "createdAt": { "type": "string", "format": "date-time" }, "updatedAt": { "type": "string", "format": "date-time" } } },
       "PartnerParticipantResult": { "type": "object", "required": ["participant", "created"], "properties": { "participant": { "$ref": "#/components/schemas/PartnerParticipant" }, "created": { "type": "boolean" } } },

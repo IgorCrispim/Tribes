@@ -74,6 +74,35 @@ function organizerGrantDto(row) {
   };
 }
 
+function socialProvisionDto(row) {
+  return {
+    id: row.id,
+    externalTribeId: row.external_tribe_id,
+    status: row.status,
+    isPrivate: row.is_private,
+    confirmationExpiresAt: row.confirmation_expires_at,
+    socialTribeId: row.social_tribe_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    confirmedAt: row.confirmed_at,
+  };
+}
+
+function socialInvitationDto(row) {
+  return {
+    id: row.id,
+    externalInvitationId: row.external_invitation_id,
+    externalEventId: row.external_event_id,
+    externalParticipantId: row.external_participant_id,
+    status: row.status,
+    expiresAt: row.token_expires_at,
+    createdAt: row.created_at,
+    acceptedAt: row.accepted_at,
+  };
+}
+
+const emailDigest = email => createHash("sha256").update(email).digest("hex");
+
 export function createPartnerStore(database = pool) {
   async function transaction(work) {
     const client = await database.connect();
@@ -238,6 +267,58 @@ export function createPartnerStore(database = pool) {
       [key.id, app.partner_id, app.id, key.tokenHash, label, scopes, expiresAt]);
     await audit(client, { partnerId: app.partner_id, applicationId: app.id, credentialId: key.id, action: "credential.issued", resourceId: key.id });
     return { credential: keyDto(rows[0]), apiKey: key.token };
+  }
+
+  async function upsertPartnerTribe(client, principal, tribe) {
+    const inserted = await client.query(
+      `INSERT INTO partner_tribes
+         (partner_id, application_id, external_tribe_id, name, description, category, format, city, neighborhood)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (partner_id, application_id, external_tribe_id) DO NOTHING RETURNING *`,
+      [principal.partnerId, principal.applicationId, tribe.externalTribeId, tribe.name, tribe.description,
+        tribe.category, tribe.format, tribe.city, tribe.neighborhood]);
+    const identity = inserted.rows[0] ?? (await client.query(
+      `SELECT * FROM partner_tribes
+       WHERE partner_id = $1 AND application_id = $2 AND external_tribe_id = $3 FOR UPDATE`,
+      [principal.partnerId, principal.applicationId, tribe.externalTribeId])).rows[0];
+    if (identity.name !== tribe.name || identity.description !== tribe.description || identity.category !== tribe.category ||
+        identity.format !== tribe.format || identity.city !== tribe.city || identity.neighborhood !== tribe.neighborhood) {
+      throw new PartnerError(409, "identity_conflict", "O identificador externo da tribo já está associado a outros dados.");
+    }
+    const row = await selectPartnerTribeRow(client, principal, tribe.externalTribeId, true);
+    if (inserted.rowCount) await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+      credentialId: principal.credentialId, action: "tribe.created", resourceId: row.id });
+    return { row, created: inserted.rowCount > 0 };
+  }
+
+  async function reserveSocialEmailRate(client, applicationId, email) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`partner-social-mail:${applicationId}`]);
+    const windowStart = (await client.query("SELECT date_trunc('hour', clock_timestamp()) AS window_start")).rows[0].window_start;
+    await client.query(
+      "DELETE FROM partner_social_email_rate_limits WHERE window_start < clock_timestamp() - INTERVAL '24 hours'",
+    );
+    const recipientHash = emailDigest(email);
+    const recipient = await client.query(
+      `INSERT INTO partner_social_email_rate_limits (application_id, recipient_hash, window_start, send_count)
+       VALUES ($1, $2, $3, 1)
+       ON CONFLICT (application_id, recipient_hash, window_start)
+       DO UPDATE SET send_count = partner_social_email_rate_limits.send_count + 1
+       RETURNING send_count`, [applicationId, recipientHash, windowStart]);
+    const application = await client.query(
+      `SELECT COALESCE(SUM(send_count), 0)::int AS send_count
+       FROM partner_social_email_rate_limits WHERE application_id = $1 AND window_start = $2`,
+      [applicationId, windowStart]);
+    if (recipient.rows[0].send_count > 3 || application.rows[0].send_count > 100) {
+      throw new PartnerError(429, "invitation_rate_limit", "Limite de convites por e-mail excedido.", { "Retry-After": "3600" });
+    }
+  }
+
+  async function enqueuePartnerEmail(client, { email, kind, provisionId = null, invitationId = null, generation }) {
+    return (await client.query(
+      `INSERT INTO email_queue
+         (email, kind, partner_social_provision_id, partner_social_invitation_id, delivery_generation)
+       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      [email, kind, provisionId, invitationId, generation])).rows[0].id;
   }
 
   return {
@@ -782,25 +863,8 @@ export function createPartnerStore(database = pool) {
     },
 
     async createPartnerTribe(client, principal, tribe) {
-      const inserted = await client.query(
-        `INSERT INTO partner_tribes
-           (partner_id, application_id, external_tribe_id, name, description, category, format, city, neighborhood)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (partner_id, application_id, external_tribe_id) DO NOTHING RETURNING *`,
-        [principal.partnerId, principal.applicationId, tribe.externalTribeId, tribe.name, tribe.description,
-          tribe.category, tribe.format, tribe.city, tribe.neighborhood]);
-      const identity = inserted.rows[0] ?? (await client.query(
-        `SELECT * FROM partner_tribes
-         WHERE partner_id = $1 AND application_id = $2 AND external_tribe_id = $3 FOR UPDATE`,
-        [principal.partnerId, principal.applicationId, tribe.externalTribeId])).rows[0];
-      if (identity.name !== tribe.name || identity.description !== tribe.description || identity.category !== tribe.category ||
-          identity.format !== tribe.format || identity.city !== tribe.city || identity.neighborhood !== tribe.neighborhood) {
-        throw new PartnerError(409, "identity_conflict", "O identificador externo da tribo já está associado a outros dados.");
-      }
-      const row = await selectPartnerTribeRow(client, principal, tribe.externalTribeId, true);
-      if (inserted.rowCount) await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
-        credentialId: principal.credentialId, action: "tribe.created", resourceId: row.id });
-      return { tribe: partnerTribeDto(row), created: inserted.rowCount > 0 };
+      const result = await upsertPartnerTribe(client, principal, tribe);
+      return { tribe: partnerTribeDto(result.row), created: result.created };
     },
 
     async getPartnerTribe(client, principal, externalTribeId) {
@@ -814,6 +878,14 @@ export function createPartnerStore(database = pool) {
          WHERE partner_id = $1 AND application_id = $2 AND external_tribe_id = $3 FOR UPDATE`,
         [principal.partnerId, principal.applicationId, tribe.externalTribeId])).rows[0];
       if (!current) throw notFound();
+      const pendingProvision = await client.query(
+        `SELECT 1 FROM partner_social_tribe_provision_requests
+         WHERE partner_id = $1 AND application_id = $2 AND partner_tribe_id = $3
+           AND status = 'pending_confirmation' FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, current.id]);
+      if (pendingProvision.rowCount) {
+        throw new PartnerError(409, "social_provision_pending", "A tribo tem provisionamento social pendente; cancele-o antes de alterar os dados.");
+      }
       if (current.social_tribe_id) throw new PartnerError(409, "linked_tribe_read_only", "Tribos sociais vinculadas não podem ser alteradas pela API do parceiro.");
       const same = current.name === tribe.name && current.description === tribe.description && current.category === tribe.category &&
         current.format === tribe.format && current.city === tribe.city && current.neighborhood === tribe.neighborhood;
@@ -829,6 +901,748 @@ export function createPartnerStore(database = pool) {
         return partnerTribeDto(row);
       }
       return partnerTribeDto(current);
+    },
+
+    async createPartnerSocialTribeProvision(client, principal, input) {
+      const { row: partnerTribe } = await upsertPartnerTribe(client, principal, input);
+      const fingerprint = createHash("sha256").update(JSON.stringify([
+        input.externalTribeId, input.name, input.description, input.category, input.format,
+        input.city, input.neighborhood, input.moderatorEmail, input.isPrivate,
+      ])).digest("hex");
+      let request = (await client.query(
+        `SELECT * FROM partner_social_tribe_provision_requests
+         WHERE partner_id = $1 AND application_id = $2 AND partner_tribe_id = $3 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, partnerTribe.id])).rows[0];
+      if (request) {
+        if (request.request_fingerprint !== fingerprint) {
+          throw new PartnerError(409, "identity_conflict", "O identificador externo já possui outro pedido de provisionamento social.");
+        }
+        if (request.status === "expired") {
+          if (!request.moderator_email) {
+            throw new PartnerError(409, "social_provision_not_pending", "O prazo de recuperação do provisionamento terminou; use um novo externalTribeId.");
+          }
+          await reserveSocialEmailRate(client, principal.applicationId, request.moderator_email);
+          request = (await client.query(
+            `UPDATE partner_social_tribe_provision_requests
+             SET status = 'pending_confirmation', confirmation_generation = confirmation_generation + 1,
+                 confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+                 responded_at = NULL, updated_at = clock_timestamp()
+             WHERE id = $1 RETURNING *`, [request.id])).rows[0];
+          await enqueuePartnerEmail(client, { email: request.moderator_email,
+            kind: "partner_social_moderator_confirmation", provisionId: request.id,
+            generation: request.confirmation_generation });
+          await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+            credentialId: principal.credentialId, action: "tribe.social_provisioning_resent", resourceId: request.id });
+          return { provision: socialProvisionDto(request), created: false, emailQueued: true };
+        }
+        return { provision: socialProvisionDto(request), created: false, emailQueued: false };
+      }
+      if (partnerTribe.social_tribe_id) {
+        throw new PartnerError(409, "social_link_exists", "O recurso provisional já está vinculado a uma tribo social.");
+      }
+
+      await reserveSocialEmailRate(client, principal.applicationId, input.moderatorEmail);
+      request = (await client.query(
+        `INSERT INTO partner_social_tribe_provision_requests
+           (partner_id, application_id, credential_id, partner_tribe_id, external_tribe_id,
+            moderator_email, is_private, request_fingerprint, confirmation_generation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1) RETURNING *`,
+        [principal.partnerId, principal.applicationId, principal.credentialId, partnerTribe.id,
+          input.externalTribeId, input.moderatorEmail, input.isPrivate, fingerprint])).rows[0];
+      await enqueuePartnerEmail(client, { email: input.moderatorEmail,
+        kind: "partner_social_moderator_confirmation", provisionId: request.id, generation: 1 });
+      await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+        credentialId: principal.credentialId, action: "tribe.social_provisioning_requested", resourceId: request.id });
+      return { provision: socialProvisionDto(request), created: true, emailQueued: true };
+    },
+
+    async getPartnerSocialTribeProvision(client, principal, externalTribeId) {
+      externalTribeId = parseExternalResourceId(externalTribeId, "tribo");
+      let row = (await client.query(
+        `SELECT r.* FROM partner_social_tribe_provision_requests r
+         WHERE r.partner_id = $1 AND r.application_id = $2 AND r.external_tribe_id = $3 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, externalTribeId])).rows[0];
+      if (!row) throw notFound();
+      if (row.status === "pending_confirmation" && row.confirmation_expires_at && row.confirmation_expires_at <= new Date()) {
+        row = (await client.query(
+          `UPDATE partner_social_tribe_provision_requests
+           SET status = 'expired', confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+               responded_at = clock_timestamp(), updated_at = clock_timestamp()
+           WHERE id = $1 RETURNING *`, [row.id])).rows[0];
+      }
+      return { provision: socialProvisionDto(row) };
+    },
+
+    async resendPartnerSocialTribeConfirmation(client, principal, externalTribeId) {
+      externalTribeId = parseExternalResourceId(externalTribeId, "tribo");
+      const request = (await client.query(
+        `SELECT * FROM partner_social_tribe_provision_requests
+         WHERE partner_id = $1 AND application_id = $2 AND external_tribe_id = $3 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, externalTribeId])).rows[0];
+      if (!request) throw notFound();
+      if (!["pending_confirmation", "expired"].includes(request.status)) {
+        throw new PartnerError(409, "social_provision_not_pending", "Este provisionamento não aceita novo envio.");
+      }
+      if (!request.moderator_email) {
+        throw new PartnerError(409, "social_provision_not_pending", "O prazo de recuperação do provisionamento terminou; use um novo externalTribeId.");
+      }
+      await reserveSocialEmailRate(client, principal.applicationId, request.moderator_email);
+      const updated = (await client.query(
+        `UPDATE partner_social_tribe_provision_requests
+         SET status = 'pending_confirmation', confirmation_generation = confirmation_generation + 1,
+             confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+             responded_at = NULL, updated_at = clock_timestamp()
+         WHERE id = $1 RETURNING *`, [request.id])).rows[0];
+      await enqueuePartnerEmail(client, { email: updated.moderator_email,
+        kind: "partner_social_moderator_confirmation", provisionId: updated.id,
+        generation: updated.confirmation_generation });
+      await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+        credentialId: principal.credentialId, action: "tribe.social_provisioning_resent", resourceId: updated.id });
+      return { provision: socialProvisionDto(updated), emailQueued: true };
+    },
+
+    async cancelPartnerSocialTribeProvision(client, principal, externalTribeId) {
+      externalTribeId = parseExternalResourceId(externalTribeId, "tribo");
+      const request = (await client.query(
+        `SELECT * FROM partner_social_tribe_provision_requests
+         WHERE partner_id = $1 AND application_id = $2 AND external_tribe_id = $3 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, externalTribeId])).rows[0];
+      if (!request) throw notFound();
+      if (request.status === "confirmed") {
+        throw new PartnerError(409, "social_provision_already_confirmed", "Uma tribo ativada não pode ser cancelada pela API do parceiro.");
+      }
+      if (request.status === "cancelled") return { cancelled: true, changed: false };
+      await client.query(
+        `UPDATE partner_social_tribe_provision_requests
+         SET status = 'cancelled', confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+             responded_at = clock_timestamp(), updated_at = clock_timestamp()
+         WHERE id = $1`, [request.id]);
+      await client.query(
+        `UPDATE email_queue SET status = 'skipped', locked_at = NULL
+         WHERE partner_social_provision_id = $1 AND kind = 'partner_social_moderator_confirmation' AND status = 'pending'`,
+        [request.id]);
+      await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+        credentialId: principal.credentialId, action: "tribe.social_provisioning_cancelled", resourceId: request.id });
+      return { cancelled: true, changed: true };
+    },
+
+    async createPartnerSocialMemberInvitation(client, principal, externalEventId, input) {
+      externalEventId = parseExternalResourceId(externalEventId, "evento");
+      input.externalParticipantId = parseExternalResourceId(input.externalParticipantId, "participante");
+      input.externalInvitationId = parseExternalResourceId(input.externalInvitationId, "convite");
+      const event = (await client.query(
+        `SELECT id, partner_tribe_id, cancelled_at, starts_at, ends_at
+         FROM partner_events
+         WHERE partner_id = $1 AND application_id = $2 AND external_event_id = $3 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, externalEventId])).rows[0];
+      if (!event) throw notFound();
+      if (event.cancelled_at || (event.ends_at ?? event.starts_at) <= new Date()) {
+        throw new PartnerError(409, "event_not_active", "O evento cancelado ou encerrado não aceita novos convites.");
+      }
+      const participant = (await client.query(
+        `SELECT id, status FROM partner_event_participants
+         WHERE partner_id = $1 AND application_id = $2 AND partner_event_id = $3
+           AND external_participant_id = $4 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, event.id, input.externalParticipantId])).rows[0];
+      if (!participant) throw participantNotFound();
+      if (participant.status !== "active") throw new PartnerError(409, "participant_cancelled", "O registro do participante foi cancelado.");
+      const linked = (await client.query(
+        `SELECT pt.social_tribe_id, link.id AS social_link_id
+         FROM partner_tribes pt
+         JOIN partner_social_tribe_link_history link
+           ON link.partner_id = pt.partner_id AND link.application_id = pt.application_id
+          AND link.partner_tribe_id = pt.id AND link.social_tribe_id_snapshot = pt.social_tribe_id
+          AND link.revoked_at IS NULL
+         JOIN tribes t ON t.id = link.social_tribe_id_snapshot
+         WHERE pt.id = $1 AND pt.partner_id = $2 AND pt.application_id = $3
+         FOR SHARE OF pt, link, t`, [event.partner_tribe_id, principal.partnerId, principal.applicationId])).rows[0];
+      if (!linked) throw new PartnerError(409, "social_link_required", "O recurso do parceiro ainda não possui vínculo social ativo.");
+
+      let invitation = (await client.query(
+        `SELECT * FROM partner_social_member_invitations
+         WHERE partner_id = $1 AND application_id = $2 AND partner_event_id = $3
+           AND external_invitation_id = $4 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, event.id, input.externalInvitationId])).rows[0];
+      if (invitation) {
+        if (invitation.partner_event_participant_id !== participant.id ||
+            invitation.recipient_email !== input.email) {
+          throw new PartnerError(409, "identity_conflict", "O identificador externo do convite já está associado a outros dados.");
+        }
+        return { invitation: socialInvitationDto(invitation), created: false, emailQueued: false };
+      }
+      const otherInvitation = (await client.query(
+        `SELECT id FROM partner_social_member_invitations
+         WHERE partner_id = $1 AND application_id = $2 AND partner_event_participant_id = $3`,
+        [principal.partnerId, principal.applicationId, participant.id])).rows[0];
+      if (otherInvitation) throw new PartnerError(409, "identity_conflict", "O participante já possui um convite externo registrado.");
+
+      await reserveSocialEmailRate(client, principal.applicationId, input.email);
+      invitation = (await client.query(
+        `INSERT INTO partner_social_member_invitations
+           (partner_id, application_id, credential_id, partner_event_id, partner_event_participant_id,
+            partner_tribe_id, social_tribe_id, social_link_id, external_invitation_id, recipient_email, token_generation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1) RETURNING *`,
+        [principal.partnerId, principal.applicationId, principal.credentialId, event.id, participant.id,
+          event.partner_tribe_id, linked.social_tribe_id, linked.social_link_id,
+          input.externalInvitationId, input.email])).rows[0];
+      await enqueuePartnerEmail(client, { email: input.email, kind: "partner_social_member_invitation",
+        invitationId: invitation.id, generation: 1 });
+      await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+        credentialId: principal.credentialId, action: "tribe.member_invitation_created",
+        resourceId: invitation.id, partnerEventId: event.id });
+      const result = (await client.query(
+        `SELECT i.*, e.external_event_id, p.external_participant_id
+         FROM partner_social_member_invitations i
+         JOIN partner_events e ON e.id = i.partner_event_id
+         JOIN partner_event_participants p ON p.id = i.partner_event_participant_id
+         WHERE i.id = $1`, [invitation.id])).rows[0];
+      return { invitation: socialInvitationDto(result), created: true, emailQueued: true };
+    },
+
+    async getPartnerSocialMemberInvitation(client, principal, externalEventId, externalInvitationId) {
+      externalEventId = parseExternalResourceId(externalEventId, "evento");
+      externalInvitationId = parseExternalResourceId(externalInvitationId, "convite");
+      let invitation = (await client.query(
+        `SELECT i.*, e.external_event_id, p.external_participant_id
+         FROM partner_social_member_invitations i
+         JOIN partner_events e ON e.id = i.partner_event_id AND e.partner_id = i.partner_id AND e.application_id = i.application_id
+         JOIN partner_event_participants p ON p.id = i.partner_event_participant_id
+         WHERE i.partner_id = $1 AND i.application_id = $2 AND e.external_event_id = $3
+           AND i.external_invitation_id = $4 FOR UPDATE OF i`,
+        [principal.partnerId, principal.applicationId, externalEventId, externalInvitationId])).rows[0];
+      if (!invitation) throw notFound();
+      if (invitation.status === "pending" && invitation.token_expires_at && invitation.token_expires_at <= new Date()) {
+        invitation = (await client.query(
+          `UPDATE partner_social_member_invitations
+           SET status = 'expired', token_hash = NULL, token_expires_at = NULL,
+               responded_at = clock_timestamp(), updated_at = clock_timestamp()
+           WHERE id = $1 RETURNING *`, [invitation.id])).rows[0];
+        invitation.external_event_id = externalEventId;
+        invitation.external_participant_id = (await client.query(
+          "SELECT external_participant_id FROM partner_event_participants WHERE id = $1", [invitation.partner_event_participant_id])).rows[0]?.external_participant_id;
+      }
+      return { invitation: socialInvitationDto(invitation) };
+    },
+
+    async resendPartnerSocialMemberInvitation(client, principal, externalEventId, externalInvitationId) {
+      externalEventId = parseExternalResourceId(externalEventId, "evento");
+      externalInvitationId = parseExternalResourceId(externalInvitationId, "convite");
+      const event = (await client.query(
+        `SELECT id, cancelled_at, starts_at, ends_at
+         FROM partner_events WHERE partner_id = $1 AND application_id = $2
+           AND external_event_id = $3 FOR UPDATE`,
+        [principal.partnerId, principal.applicationId, externalEventId])).rows[0];
+      if (!event) throw notFound();
+      const row = (await client.query(
+        `SELECT i.*, p.external_participant_id, p.status AS participant_status,
+                pt.social_tribe_id, link.id AS active_link_id
+         FROM partner_social_member_invitations i
+         JOIN partner_event_participants p ON p.id = i.partner_event_participant_id
+         JOIN partner_tribes pt ON pt.id = i.partner_tribe_id AND pt.partner_id = i.partner_id AND pt.application_id = i.application_id
+         LEFT JOIN partner_social_tribe_link_history link
+           ON link.id = i.social_link_id AND link.revoked_at IS NULL
+         WHERE i.partner_id = $1 AND i.application_id = $2 AND i.partner_event_id = $3
+           AND i.external_invitation_id = $4 FOR UPDATE OF i, p, pt`,
+        [principal.partnerId, principal.applicationId, event.id, externalInvitationId])).rows[0];
+      if (!row) throw notFound();
+      if (["accepted", "declined", "cancelled"].includes(row.status)) {
+        throw new PartnerError(409, "invitation_not_pending", "Este convite não aceita reenvio.");
+      }
+      if (!row.recipient_email) throw new PartnerError(409, "invitation_not_pending", "O prazo de recuperação do convite terminou.");
+      if (event.cancelled_at || row.participant_status !== "active" || !row.active_link_id || row.social_tribe_id === null ||
+          (event.ends_at ?? event.starts_at) <= new Date()) {
+        throw new PartnerError(409, "event_not_active", "O evento ou vínculo social não aceita novos convites.");
+      }
+      await reserveSocialEmailRate(client, principal.applicationId, row.recipient_email);
+      const invitation = (await client.query(
+        `UPDATE partner_social_member_invitations
+         SET status = 'pending', cancel_reason = NULL, token_hash = NULL, token_expires_at = NULL,
+             token_generation = token_generation + 1, updated_at = clock_timestamp()
+         WHERE id = $1 RETURNING *`, [row.id])).rows[0];
+      await enqueuePartnerEmail(client, { email: invitation.recipient_email,
+        kind: "partner_social_member_invitation", invitationId: invitation.id,
+        generation: invitation.token_generation });
+      await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+        credentialId: principal.credentialId, action: "tribe.member_invitation_resent",
+        resourceId: invitation.id, partnerEventId: event.id });
+      return { invitation: socialInvitationDto({ ...invitation, external_event_id: externalEventId,
+        external_participant_id: row.external_participant_id }), emailQueued: true };
+    },
+
+    async cancelPartnerSocialMemberInvitation(client, principal, externalEventId, externalInvitationId) {
+      externalEventId = parseExternalResourceId(externalEventId, "evento");
+      externalInvitationId = parseExternalResourceId(externalInvitationId, "convite");
+      const invitation = (await client.query(
+        `SELECT i.* FROM partner_social_member_invitations i
+         JOIN partner_events e ON e.id = i.partner_event_id AND e.partner_id = i.partner_id AND e.application_id = i.application_id
+         WHERE i.partner_id = $1 AND i.application_id = $2 AND e.external_event_id = $3
+           AND i.external_invitation_id = $4 FOR UPDATE OF i`,
+        [principal.partnerId, principal.applicationId, externalEventId, externalInvitationId])).rows[0];
+      if (!invitation) throw notFound();
+      if (invitation.status === "accepted") {
+        throw new PartnerError(409, "membership_already_active", "O aceite criou uma membership; o parceiro não pode removê-la.");
+      }
+      if (invitation.status === "cancelled") return { cancelled: true, changed: false };
+      await client.query(
+        `UPDATE partner_social_member_invitations
+         SET status = 'cancelled', cancel_reason = 'partner_cancelled', token_hash = NULL,
+             token_expires_at = NULL, responded_at = clock_timestamp(), updated_at = clock_timestamp()
+         WHERE id = $1`, [invitation.id]);
+      await client.query(
+        `UPDATE email_queue SET status = 'skipped', locked_at = NULL
+         WHERE partner_social_invitation_id = $1 AND kind = 'partner_social_member_invitation' AND status = 'pending'`,
+        [invitation.id]);
+      await audit(client, { partnerId: principal.partnerId, applicationId: principal.applicationId,
+        credentialId: principal.credentialId, action: "tribe.member_invitation_cancelled",
+        resourceId: invitation.id, partnerEventId: invitation.partner_event_id });
+      return { cancelled: true, changed: true };
+    },
+
+    async preparePartnerSocialProvisionEmail({ requestId, generation, tokenHash, expiresAt }) {
+      return transaction(async client => {
+        const row = (await client.query(
+          `SELECT r.*, pt.name, pt.description, pt.category, pt.format, pt.city, pt.neighborhood,
+                  p.name AS partner_name, p.status AS partner_status,
+                  a.name AS application_name, a.status AS application_status, a.scopes AS application_scopes
+           FROM partner_social_tribe_provision_requests r
+           JOIN partner_tribes pt ON pt.id = r.partner_tribe_id
+             AND pt.partner_id = r.partner_id AND pt.application_id = r.application_id
+           JOIN partners p ON p.id = r.partner_id
+           JOIN partner_applications a ON a.id = r.application_id AND a.partner_id = r.partner_id
+           WHERE r.id = $1 FOR UPDATE OF r`, [requestId])).rows[0];
+        if (!row || row.status !== "pending_confirmation" || row.confirmation_generation !== generation ||
+            row.partner_status !== "active" || row.application_status !== "active" ||
+            !row.application_scopes.includes("organizers:write") || !row.application_scopes.includes("moderators:write")) return null;
+        const updated = (await client.query(
+          `UPDATE partner_social_tribe_provision_requests
+           SET confirmation_token_hash = $2, confirmation_expires_at = $3, updated_at = clock_timestamp()
+           WHERE id = $1 RETURNING id`, [requestId, tokenHash, expiresAt])).rows[0];
+        if (!updated) return null;
+        return { email: row.moderator_email, partnerName: row.partner_name,
+          applicationName: row.application_name, tribeName: row.name, isPrivate: row.is_private };
+      });
+    },
+
+    async preparePartnerSocialMemberInvitationEmail({ invitationId, generation, tokenHash, expiresAt }) {
+      return transaction(async client => {
+        const row = (await client.query(
+          `SELECT i.*, e.title AS event_title, e.cancelled_at,
+                  pt.social_tribe_id, t.name AS tribe_name,
+                  p.name AS partner_name, p.status AS partner_status,
+                  a.name AS application_name, a.status AS application_status, a.scopes AS application_scopes,
+                  participant.status AS participant_status,
+                  link.id AS active_link_id
+           FROM partner_social_member_invitations i
+           JOIN partner_events e ON e.id = i.partner_event_id AND e.partner_id = i.partner_id AND e.application_id = i.application_id
+           JOIN partner_event_participants participant ON participant.id = i.partner_event_participant_id
+           JOIN partner_tribes pt ON pt.id = i.partner_tribe_id AND pt.partner_id = i.partner_id AND pt.application_id = i.application_id
+           LEFT JOIN tribes t ON t.id = i.social_tribe_id
+           JOIN partners p ON p.id = i.partner_id
+           JOIN partner_applications a ON a.id = i.application_id AND a.partner_id = i.partner_id
+           LEFT JOIN partner_social_tribe_link_history link
+             ON link.id = i.social_link_id AND link.revoked_at IS NULL
+           WHERE i.id = $1 FOR UPDATE OF i`, [invitationId])).rows[0];
+        if (!row || row.status !== "pending" || row.token_generation !== generation || row.cancelled_at ||
+            row.participant_status !== "active" || !row.active_link_id ||
+            !row.tribe_name || row.partner_status !== "active" || row.application_status !== "active" ||
+            !row.application_scopes.includes("invitations:write")) return null;
+        const updated = await client.query(
+          `UPDATE partner_social_member_invitations
+           SET token_hash = $2, token_expires_at = $3, updated_at = clock_timestamp()
+           WHERE id = $1 AND status = 'pending'`, [invitationId, tokenHash, expiresAt]);
+        if (!updated.rowCount) return null;
+        return { email: row.recipient_email, partnerName: row.partner_name,
+          applicationName: row.application_name, tribeName: row.tribe_name, eventTitle: row.event_title };
+      });
+    },
+
+    async clearPartnerSocialEmailToken({ kind, resourceId, generation }) {
+      return transaction(async client => {
+        if (kind === "partner_social_moderator_confirmation") {
+          const result = await client.query(
+            `UPDATE partner_social_tribe_provision_requests
+             SET confirmation_token_hash = NULL, confirmation_expires_at = NULL, updated_at = clock_timestamp()
+             WHERE id = $1 AND confirmation_generation = $2 AND status = 'pending_confirmation'`,
+            [resourceId, generation]);
+          return result.rowCount > 0;
+        }
+        if (kind === "partner_social_member_invitation") {
+          const result = await client.query(
+            `UPDATE partner_social_member_invitations
+             SET token_hash = NULL, token_expires_at = NULL, updated_at = clock_timestamp()
+             WHERE id = $1 AND token_generation = $2 AND status = 'pending'`,
+            [resourceId, generation]);
+          return result.rowCount > 0;
+        }
+        return false;
+      });
+    },
+
+    async expirePartnerSocialWorkflows() {
+      return transaction(async client => {
+        const provisions = await client.query(
+          `UPDATE partner_social_tribe_provision_requests
+           SET status = 'expired', confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+               responded_at = clock_timestamp(), updated_at = clock_timestamp()
+           WHERE status = 'pending_confirmation' AND confirmation_expires_at <= clock_timestamp()
+           RETURNING id`);
+        const invitations = await client.query(
+          `UPDATE partner_social_member_invitations
+           SET status = 'expired', token_hash = NULL, token_expires_at = NULL,
+               responded_at = clock_timestamp(), updated_at = clock_timestamp()
+           WHERE status = 'pending' AND token_expires_at <= clock_timestamp()
+           RETURNING id`);
+        await client.query(
+          `UPDATE email_queue SET status = 'skipped', locked_at = NULL
+           WHERE status = 'pending' AND (
+             partner_social_provision_id = ANY($1::uuid[]) OR
+             partner_social_invitation_id = ANY($2::uuid[])
+           )`, [provisions.rows.map(row => row.id), invitations.rows.map(row => row.id)]);
+        await client.query("DELETE FROM partner_social_provision_previews WHERE expires_at <= clock_timestamp()");
+        await client.query("DELETE FROM partner_social_invitation_previews WHERE expires_at <= clock_timestamp()");
+        await client.query("DELETE FROM partner_social_email_rate_limits WHERE window_start < clock_timestamp() - INTERVAL '24 hours'");
+        await client.query(
+          `UPDATE partner_social_tribe_provision_requests SET moderator_email = NULL
+           WHERE status <> 'pending_confirmation' AND updated_at < clock_timestamp() - INTERVAL '90 days'
+             AND moderator_email IS NOT NULL`);
+        await client.query(
+          `UPDATE partner_social_member_invitations SET recipient_email = NULL
+           WHERE status <> 'pending' AND updated_at < clock_timestamp() - INTERVAL '90 days'
+             AND recipient_email IS NOT NULL`);
+        return { provisionsExpired: provisions.rowCount, invitationsExpired: invitations.rowCount };
+      });
+    },
+
+    async previewPartnerSocialProvision({ sessionToken, userId, rawToken }) {
+      userId = partnerUuid(userId);
+      const tokenHash = digestSessionToken(rawToken);
+      return transaction(async client => {
+        await lockSocialSession(client, sessionToken, userId);
+        const user = (await client.query("SELECT email FROM users WHERE id = $1 FOR SHARE", [userId])).rows[0];
+        const row = (await client.query(
+          `SELECT r.*, pt.id AS partner_tribe_id, pt.updated_at AS partner_tribe_updated_at,
+                  pt.name, pt.description, pt.category, pt.format, pt.city, pt.neighborhood,
+                  p.name AS partner_name, p.status AS partner_status,
+                  a.name AS application_name, a.status AS application_status, a.scopes AS application_scopes
+           FROM partner_social_tribe_provision_requests r
+           JOIN partner_tribes pt ON pt.id = r.partner_tribe_id
+             AND pt.partner_id = r.partner_id AND pt.application_id = r.application_id
+           JOIN partners p ON p.id = r.partner_id
+           JOIN partner_applications a ON a.id = r.application_id AND a.partner_id = r.partner_id
+           WHERE r.confirmation_token_hash = $1 AND r.status = 'pending_confirmation'
+             AND r.confirmation_expires_at > clock_timestamp()
+           FOR UPDATE OF r, pt`, [tokenHash])).rows[0];
+        if (!row || !user || row.moderator_email !== user.email || row.partner_status !== "active" ||
+            row.application_status !== "active" || !row.application_scopes.includes("organizers:write") ||
+            !row.application_scopes.includes("moderators:write")) {
+          throw new PartnerError(404, "social_provision_confirmation_invalid", "Confirmação inválida, expirada ou destinada a outra conta.");
+        }
+        await client.query("DELETE FROM partner_social_provision_previews WHERE expires_at <= clock_timestamp()");
+        const token = confirmationToken();
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+        await client.query(
+          `INSERT INTO partner_social_provision_previews
+             (token_hash, provision_request_id, requested_by, confirmation_token_hash_snapshot, request_updated_at_snapshot,
+              partner_name_snapshot, application_name_snapshot, partner_tribe_updated_at_snapshot, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [digestSessionToken(token), row.id, userId, row.confirmation_token_hash, row.updated_at,
+            row.partner_name, row.application_name, row.partner_tribe_updated_at, expiresAt]);
+        return { confirmationToken: token, expiresAt: expiresAt.toISOString(),
+          partner: { name: row.partner_name }, application: { name: row.application_name },
+          tribe: { externalTribeId: row.external_tribe_id, name: row.name,
+            description: row.description, category: row.category, format: row.format,
+            city: row.city, neighborhood: row.neighborhood, isPrivate: row.is_private } };
+      });
+    },
+
+    async confirmPartnerSocialProvision({ sessionToken, userId, confirmationToken: rawConfirmationToken,
+      confirmPrivateSharing = false, passwordHash = null }) {
+      userId = partnerUuid(userId);
+      if (typeof rawConfirmationToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(rawConfirmationToken)) {
+        throw partnerInvalid("Token de confirmação inválido.");
+      }
+      const previewHash = digestSessionToken(rawConfirmationToken);
+      return transaction(async client => {
+        await lockSocialSession(client, sessionToken, userId);
+        const user = (await client.query("SELECT email FROM users WHERE id = $1 FOR SHARE", [userId])).rows[0];
+        const preview = (await client.query(
+          `SELECT * FROM partner_social_provision_previews
+           WHERE token_hash = $1 AND requested_by = $2 FOR UPDATE`, [previewHash, userId])).rows[0];
+        if (!preview) throw new PartnerError(409, "social_provision_preview_expired", "A prévia expirou ou não pertence a esta conta.");
+        const request = (await client.query(
+          `SELECT r.*, p.status AS partner_status, a.status AS application_status, a.scopes AS application_scopes
+           FROM partner_social_tribe_provision_requests r
+           JOIN partners p ON p.id = r.partner_id
+           JOIN partner_applications a ON a.id = r.application_id AND a.partner_id = r.partner_id
+           WHERE r.id = $1 FOR UPDATE OF r, p, a`, [preview.provision_request_id])).rows[0];
+        if (preview.consumed_at) {
+          if (request?.status === "confirmed" && request.confirmed_by_user_id === userId &&
+              preview.responded_by_user_id === userId) {
+            return { provisioned: true, created: false, socialTribeId: request.social_tribe_id,
+              authorizedAt: request.confirmed_at };
+          }
+          throw new PartnerError(409, "social_provision_preview_expired", "A prévia já foi consumida.");
+        }
+        if (!request || request.status !== "pending_confirmation" || request.moderator_email !== user?.email ||
+            request.confirmation_token_hash === null || request.confirmation_expires_at <= new Date() ||
+            request.confirmation_token_hash !== preview.confirmation_token_hash_snapshot ||
+            request.partner_status !== "active" || request.application_status !== "active" ||
+            !request.application_scopes.includes("organizers:write") || !request.application_scopes.includes("moderators:write")) {
+          throw new PartnerError(409, "social_provision_confirmation_invalid", "A solicitação não está mais confirmável.");
+        }
+        const tribe = (await client.query(
+          `SELECT * FROM partner_tribes WHERE id = $1 AND partner_id = $2 AND application_id = $3 FOR UPDATE`,
+          [request.partner_tribe_id, request.partner_id, request.application_id])).rows[0];
+        const snapshotMatches = tribe && tribe.updated_at.getTime() === preview.partner_tribe_updated_at_snapshot.getTime() &&
+          request.updated_at.getTime() === preview.request_updated_at_snapshot.getTime();
+        if (!snapshotMatches || tribe.social_tribe_id) {
+          throw new PartnerError(409, "social_provision_preview_changed", "Os dados mudaram desde a prévia. Solicite uma nova confirmação.");
+        }
+        if (request.is_private && (confirmPrivateSharing !== true || !passwordHash)) {
+          throw new PartnerError(400, request.is_private && confirmPrivateSharing !== true
+            ? "private_tribe_consent_required" : "invalid_payload",
+          request.is_private && confirmPrivateSharing !== true
+            ? "Confirme o compartilhamento de dados da tribo privada." : "Defina a senha da tribo privada.");
+        }
+        if (!request.is_private && passwordHash) throw partnerInvalid("Tribo pública não aceita senha de tribo.");
+
+        const socialTribe = (await client.query(
+          `INSERT INTO tribes
+             (name, description, category, format, city, neighborhood, created_by, moderator_id, is_private, password_hash)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9)
+           RETURNING id, name, created_at`,
+          [tribe.name, tribe.description, tribe.category, tribe.format, tribe.city, tribe.neighborhood,
+            userId, request.is_private, passwordHash])).rows[0];
+        await client.query(
+          `INSERT INTO tribe_memberships (tribe_id, user_id, status, joined_at)
+           VALUES ($1, $2, 'active', clock_timestamp())`, [socialTribe.id, userId]);
+        const history = (await client.query(
+          `INSERT INTO partner_social_tribe_link_history
+             (partner_id, application_id, partner_tribe_id, social_tribe_id_snapshot, authorized_by,
+              private_at_authorization, private_data_consent, provision_request_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, authorized_at`,
+          [request.partner_id, request.application_id, tribe.id, socialTribe.id, userId,
+            request.is_private, request.is_private && confirmPrivateSharing, request.id])).rows[0];
+        const mapped = await client.query(
+          `UPDATE partner_tribes SET social_tribe_id = $4, updated_at = clock_timestamp()
+           WHERE id = $1 AND partner_id = $2 AND application_id = $3 AND social_tribe_id IS NULL`,
+          [tribe.id, request.partner_id, request.application_id, socialTribe.id]);
+        if (!mapped.rowCount) throw new PartnerError(409, "social_link_exists", "O recurso do parceiro já está vinculado.");
+        const confirmed = await client.query(
+          `UPDATE partner_social_tribe_provision_requests
+           SET status = 'confirmed', social_tribe_id = $2, confirmed_by_user_id = $3,
+               confirmed_at = clock_timestamp(), responded_at = clock_timestamp(),
+               confirmation_token_hash = NULL, confirmation_expires_at = NULL, updated_at = clock_timestamp()
+           WHERE id = $1 AND status = 'pending_confirmation'`, [request.id, socialTribe.id, userId]);
+        if (!confirmed.rowCount) throw new PartnerError(409, "social_provision_confirmation_invalid", "A solicitação foi confirmada em outra requisição.");
+        await client.query(
+          `UPDATE partner_social_provision_previews
+           SET consumed_at = clock_timestamp(), responded_by_user_id = $2 WHERE id = $1`, [preview.id, userId]);
+        await client.query("DELETE FROM partner_social_provision_previews WHERE provision_request_id = $1 AND id <> $2", [request.id, preview.id]);
+        return { provisioned: true, created: true, socialTribeId: socialTribe.id,
+          tribeName: socialTribe.name, linkId: history.id, authorizedAt: history.authorized_at };
+      });
+    },
+
+    async declinePartnerSocialProvision({ sessionToken, userId, confirmationToken: rawToken }) {
+      userId = partnerUuid(userId);
+      if (typeof rawToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) throw partnerInvalid("Token de confirmação inválido.");
+      return transaction(async client => {
+        await lockSocialSession(client, sessionToken, userId);
+        const user = (await client.query("SELECT email FROM users WHERE id = $1 FOR SHARE", [userId])).rows[0];
+        const preview = (await client.query(
+          `SELECT * FROM partner_social_provision_previews
+           WHERE token_hash = $1 AND requested_by = $2 FOR UPDATE`,
+          [digestSessionToken(rawToken), userId])).rows[0];
+        if (!preview) throw new PartnerError(409, "social_provision_preview_expired", "A prévia expirou ou não pertence a esta conta.");
+        const request = (await client.query(
+          `SELECT * FROM partner_social_tribe_provision_requests WHERE id = $1 FOR UPDATE`,
+          [preview.provision_request_id])).rows[0];
+        if (preview.consumed_at) {
+          if (request?.status === "declined" && request.declined_by_user_id === userId && preview.responded_by_user_id === userId) {
+            return { declined: true, changed: false };
+          }
+          throw new PartnerError(409, "social_provision_preview_expired", "A prévia já foi consumida.");
+        }
+        if (!request || request.status !== "pending_confirmation" || request.moderator_email !== user?.email ||
+            request.confirmation_token_hash !== preview.confirmation_token_hash_snapshot ||
+            !request.confirmation_expires_at || request.confirmation_expires_at <= new Date()) {
+          throw new PartnerError(409, "social_provision_confirmation_invalid", "A solicitação não está mais ativa.");
+        }
+        await client.query(
+          `UPDATE partner_social_tribe_provision_requests
+           SET status = 'declined', declined_by_user_id = $2, responded_at = clock_timestamp(),
+               confirmation_token_hash = NULL, confirmation_expires_at = NULL, updated_at = clock_timestamp()
+           WHERE id = $1 AND status = 'pending_confirmation'`, [request.id, userId]);
+        await client.query(
+          `UPDATE partner_social_provision_previews
+           SET consumed_at = clock_timestamp(), responded_by_user_id = $2 WHERE id = $1`, [preview.id, userId]);
+        await client.query("DELETE FROM partner_social_provision_previews WHERE provision_request_id = $1 AND id <> $2", [request.id, preview.id]);
+        return { declined: true, changed: true };
+      });
+    },
+
+    async preparePartnerSocialInvitationPreview({ sessionToken, userId, rawToken }) {
+      userId = partnerUuid(userId);
+      return transaction(async client => {
+        await lockSocialSession(client, sessionToken, userId);
+        const user = (await client.query("SELECT email FROM users WHERE id = $1 FOR SHARE", [userId])).rows[0];
+        const row = (await client.query(
+          `SELECT i.*, e.title AS event_title, e.cancelled_at, t.name AS tribe_name,
+                  p.name AS partner_name, p.status AS partner_status,
+                  a.name AS application_name, a.status AS application_status, a.scopes AS application_scopes,
+                  participant.status AS participant_status, link.id AS active_link_id
+           FROM partner_social_member_invitations i
+           JOIN partner_events e ON e.id = i.partner_event_id
+           JOIN partner_event_participants participant ON participant.id = i.partner_event_participant_id
+           JOIN tribes t ON t.id = i.social_tribe_id
+           JOIN partners p ON p.id = i.partner_id
+           JOIN partner_applications a ON a.id = i.application_id AND a.partner_id = i.partner_id
+           LEFT JOIN partner_social_tribe_link_history link
+             ON link.id = i.social_link_id AND link.revoked_at IS NULL
+           WHERE i.token_hash = $1 AND i.status = 'pending' AND i.token_expires_at > clock_timestamp()
+           FOR UPDATE OF i`, [digestSessionToken(rawToken)])).rows[0];
+        if (!row || row.recipient_email !== user?.email || row.cancelled_at || row.participant_status !== "active" ||
+            !row.active_link_id || row.partner_status !== "active" || row.application_status !== "active" ||
+            !row.application_scopes.includes("invitations:write")) {
+          throw new PartnerError(404, "partner_invitation_invalid", "Convite inválido, expirado ou destinado a outra conta.");
+        }
+        await client.query("DELETE FROM partner_social_invitation_previews WHERE expires_at <= clock_timestamp()");
+        const previewToken = confirmationToken();
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+        await client.query(
+          `INSERT INTO partner_social_invitation_previews
+             (token_hash, invitation_id, requested_by, invitation_token_hash_snapshot, invitation_updated_at_snapshot,
+              social_tribe_id_snapshot, event_title_snapshot, social_tribe_name_snapshot, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [digestSessionToken(previewToken), row.id, userId, row.token_hash, row.updated_at,
+            row.social_tribe_id, row.event_title, row.tribe_name, expiresAt]);
+        return { confirmationToken: previewToken, expiresAt: expiresAt.toISOString(),
+          partner: { name: row.partner_name }, application: { name: row.application_name },
+          event: { title: row.event_title }, tribe: { id: row.social_tribe_id, name: row.tribe_name } };
+      });
+    },
+
+    async confirmPartnerSocialInvitation({ sessionToken, userId, confirmationToken: rawToken }) {
+      userId = partnerUuid(userId);
+      if (typeof rawToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) throw partnerInvalid("Token de confirmação inválido.");
+      return transaction(async client => {
+        await lockSocialSession(client, sessionToken, userId);
+        const user = (await client.query("SELECT email FROM users WHERE id = $1 FOR SHARE", [userId])).rows[0];
+        const preview = (await client.query(
+          `SELECT * FROM partner_social_invitation_previews
+           WHERE token_hash = $1 AND requested_by = $2 FOR UPDATE`,
+          [digestSessionToken(rawToken), userId])).rows[0];
+        if (!preview) throw new PartnerError(409, "partner_invitation_preview_expired", "A prévia expirou ou não pertence a esta conta.");
+        const identity = (await client.query(
+          `SELECT partner_id, application_id, partner_event_id, partner_event_participant_id,
+                  partner_tribe_id, social_tribe_id, social_link_id
+           FROM partner_social_member_invitations WHERE id = $1`, [preview.invitation_id])).rows[0];
+        if (preview.consumed_at) {
+          const accepted = identity ? (await client.query(
+            `SELECT i.status, i.accepted_by_user_id, t.name AS tribe_name
+             FROM partner_social_member_invitations i LEFT JOIN tribes t ON t.id = i.social_tribe_id
+             WHERE i.id = $1`, [preview.invitation_id])).rows[0] : null;
+          if (accepted?.status === "accepted" && accepted.accepted_by_user_id === userId &&
+              preview.responded_by_user_id === userId) {
+            return { isMember: true, joined: false, tribeId: identity.social_tribe_id, tribeName: accepted.tribe_name };
+          }
+          throw new PartnerError(409, "partner_invitation_preview_expired", "A prévia já foi consumida.");
+        }
+        if (!identity) throw new PartnerError(409, "partner_invitation_changed", "O convite não está mais ativo.");
+
+        // Serialize against event/participant cancellation using the established
+        // social order: tribe, partner/link, event, participant, invitation.
+        const tribe = (await client.query(
+          "SELECT id, name FROM tribes WHERE id = $1 FOR UPDATE", [identity.social_tribe_id])).rows[0];
+        const application = await lockPartnerApplication(client, identity.application_id, { requireOrganizerScope: false });
+        const partnerTribe = (await client.query(
+          `SELECT id, social_tribe_id FROM partner_tribes
+           WHERE id = $1 AND partner_id = $2 AND application_id = $3 FOR UPDATE`,
+          [identity.partner_tribe_id, identity.partner_id, identity.application_id])).rows[0];
+        const activeLink = (await client.query(
+          `SELECT id FROM partner_social_tribe_link_history
+           WHERE id = $1 AND partner_id = $2 AND application_id = $3 AND partner_tribe_id = $4
+             AND social_tribe_id_snapshot = $5 AND revoked_at IS NULL FOR SHARE`,
+          [identity.social_link_id, identity.partner_id, identity.application_id,
+            identity.partner_tribe_id, identity.social_tribe_id])).rows[0];
+        const event = (await client.query(
+          `SELECT id, title, cancelled_at FROM partner_events
+           WHERE id = $1 AND partner_id = $2 AND application_id = $3 FOR UPDATE`,
+          [identity.partner_event_id, identity.partner_id, identity.application_id])).rows[0];
+        const participant = (await client.query(
+          `SELECT status FROM partner_event_participants
+           WHERE id = $1 AND partner_id = $2 AND application_id = $3 AND partner_event_id = $4 FOR UPDATE`,
+          [identity.partner_event_participant_id, identity.partner_id, identity.application_id, identity.partner_event_id])).rows[0];
+        const row = (await client.query(
+          `SELECT * FROM partner_social_member_invitations WHERE id = $1 FOR UPDATE`,
+          [preview.invitation_id])).rows[0];
+        if (!row || row.status !== "pending" || row.recipient_email !== user?.email ||
+            !row.token_hash || !row.token_expires_at || row.token_expires_at <= new Date() || row.cancelled_at ||
+            row.token_hash !== preview.invitation_token_hash_snapshot ||
+            !tribe || !partnerTribe || partnerTribe.social_tribe_id !== identity.social_tribe_id || !activeLink ||
+            !event || event.cancelled_at || participant?.status !== "active" ||
+            application.partner.status !== "active" || application.app.status !== "active" ||
+            !application.app.scopes.includes("invitations:write") || !tribe.name ||
+            row.updated_at.getTime() !== preview.invitation_updated_at_snapshot.getTime() ||
+            event.title !== preview.event_title_snapshot || tribe.name !== preview.social_tribe_name_snapshot ||
+            identity.social_tribe_id !== preview.social_tribe_id_snapshot) {
+          throw new PartnerError(409, "partner_invitation_changed", "O convite não está mais ativo. Solicite um novo.");
+        }
+        const membership = await client.query(
+          `INSERT INTO tribe_memberships (tribe_id, user_id, status, joined_at, left_at)
+           VALUES ($1, $2, 'active', clock_timestamp(), NULL)
+           ON CONFLICT (tribe_id, user_id) DO UPDATE
+             SET status = 'active', joined_at = clock_timestamp(), left_at = NULL
+             WHERE tribe_memberships.status <> 'active'`, [identity.social_tribe_id, userId]);
+        await client.query(
+          `UPDATE partner_social_member_invitations
+           SET status = 'accepted', accepted_by_user_id = $2, accepted_at = clock_timestamp(),
+               responded_at = clock_timestamp(), token_hash = NULL, token_expires_at = NULL,
+               updated_at = clock_timestamp()
+           WHERE id = $1 AND status = 'pending'`, [row.id, userId]);
+        await client.query(
+          `UPDATE partner_social_invitation_previews
+           SET consumed_at = clock_timestamp(), responded_by_user_id = $2 WHERE id = $1`, [preview.id, userId]);
+        await client.query("DELETE FROM partner_social_invitation_previews WHERE invitation_id = $1 AND id <> $2", [row.id, preview.id]);
+        return { isMember: true, joined: membership.rowCount > 0, tribeId: identity.social_tribe_id, tribeName: tribe.name };
+      });
+    },
+
+    async declinePartnerSocialInvitation({ sessionToken, userId, confirmationToken: rawToken }) {
+      userId = partnerUuid(userId);
+      if (typeof rawToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) throw partnerInvalid("Token de confirmação inválido.");
+      return transaction(async client => {
+        await lockSocialSession(client, sessionToken, userId);
+        const user = (await client.query("SELECT email FROM users WHERE id = $1 FOR SHARE", [userId])).rows[0];
+        const preview = (await client.query(
+          `SELECT * FROM partner_social_invitation_previews
+           WHERE token_hash = $1 AND requested_by = $2 FOR UPDATE`,
+          [digestSessionToken(rawToken), userId])).rows[0];
+        if (!preview) throw new PartnerError(409, "partner_invitation_preview_expired", "A prévia expirou ou não pertence a esta conta.");
+        const invitation = (await client.query(
+          `SELECT * FROM partner_social_member_invitations WHERE id = $1 FOR UPDATE`,
+          [preview.invitation_id])).rows[0];
+        if (preview.consumed_at) {
+          if (invitation?.status === "declined" && preview.responded_by_user_id === userId) return { declined: true, changed: false };
+          throw new PartnerError(409, "partner_invitation_preview_expired", "A prévia já foi consumida.");
+        }
+        if (!invitation || invitation.status !== "pending" || invitation.recipient_email !== user?.email ||
+            invitation.token_hash !== preview.invitation_token_hash_snapshot || !invitation.token_expires_at ||
+            invitation.token_expires_at <= new Date()) {
+          throw new PartnerError(409, "partner_invitation_changed", "O convite não está mais ativo.");
+        }
+        await client.query(
+          `UPDATE partner_social_member_invitations
+           SET status = 'declined', responded_at = clock_timestamp(), token_hash = NULL,
+               token_expires_at = NULL, updated_at = clock_timestamp()
+           WHERE id = $1 AND status = 'pending'`, [invitation.id]);
+        await client.query(
+          `UPDATE partner_social_invitation_previews
+           SET consumed_at = clock_timestamp(), responded_by_user_id = $2 WHERE id = $1`, [preview.id, userId]);
+        await client.query("DELETE FROM partner_social_invitation_previews WHERE invitation_id = $1 AND id <> $2", [invitation.id, preview.id]);
+        return { declined: true, changed: true };
+      });
     },
 
     async createPartnerEvent(client, principal, event) {

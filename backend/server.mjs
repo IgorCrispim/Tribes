@@ -254,6 +254,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     void expirePartnerKeyDeliveries();
     const partnerKeyDeliveryCleanupTimer = setInterval(() => void expirePartnerKeyDeliveries(), 60 * 60 * 1000);
     partnerKeyDeliveryCleanupTimer.unref();
+    const expirePartnerSocialRequests = async () => {
+      try {
+        await partnerStore.expirePartnerSocialWorkflows();
+      } catch {
+        console.error("Falha ao expirar provisionamentos e convites sociais de parceiros.");
+      }
+    };
+    void expirePartnerSocialRequests();
+    const partnerSocialCleanupTimer = setInterval(() => void expirePartnerSocialRequests(), 60 * 60 * 1000);
+    partnerSocialCleanupTimer.unref();
     startEmailQueueWorker();
     const cleanupOldAnalytics = async () => {
       try {

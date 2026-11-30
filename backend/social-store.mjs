@@ -292,7 +292,8 @@ export async function claimNextEmail() {
        WHERE status = 'processing' AND locked_at < CURRENT_TIMESTAMP - INTERVAL '1 minute'`
     );
     const { rows } = await client.query(
-      `SELECT id, email, kind, attempts, invitation_id
+      `SELECT id, email, kind, attempts, invitation_id,
+              partner_social_provision_id, partner_social_invitation_id, delivery_generation
        FROM email_queue
        WHERE status = 'pending' AND available_at <= CURRENT_TIMESTAMP
        ORDER BY CASE WHEN kind = 'password_reset' THEN 0 ELSE 1 END, created_at, id
@@ -322,7 +323,7 @@ export async function completeEmailQueueItem(id, status = "sent") {
     `UPDATE email_queue
      SET status = $2, sent_at = CASE WHEN $2 = 'sent' THEN CURRENT_TIMESTAMP ELSE sent_at END,
          locked_at = NULL, last_error = NULL
-     WHERE id = $1`,
+     WHERE id = $1 AND status = 'processing'`,
     [id, status]
   );
 }
@@ -333,7 +334,7 @@ export async function retryEmailQueueItem(id, delayMs, error, { incrementAttempt
      SET status = 'pending', attempts = attempts + $2,
          available_at = CURRENT_TIMESTAMP + ($3::double precision * INTERVAL '1 millisecond'),
          locked_at = NULL, last_error = $4
-     WHERE id = $1`,
+     WHERE id = $1 AND status = 'processing'`,
     [id, incrementAttempts ? 1 : 0, delayMs, String(error).slice(0, 500)]
   );
 }
@@ -342,7 +343,7 @@ export async function failEmailQueueItem(id, error) {
   await pool.query(
     `UPDATE email_queue
      SET status = 'failed', attempts = attempts + 1, locked_at = NULL, last_error = $2
-     WHERE id = $1`,
+     WHERE id = $1 AND status = 'processing'`,
     [id, String(error).slice(0, 500)]
   );
 }
