@@ -102,6 +102,8 @@ function socialInvitationDto(row) {
 }
 
 const emailDigest = email => createHash("sha256").update(email).digest("hex");
+const SOCIAL_EMAIL_RECIPIENT_HOURLY_LIMIT = 5;
+const SOCIAL_EMAIL_APPLICATION_HOURLY_LIMIT = 100;
 
 export function createPartnerStore(database = pool) {
   async function transaction(work) {
@@ -293,7 +295,12 @@ export function createPartnerStore(database = pool) {
 
   async function reserveSocialEmailRate(client, applicationId, email) {
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`partner-social-mail:${applicationId}`]);
-    const windowStart = (await client.query("SELECT date_trunc('hour', clock_timestamp()) AS window_start")).rows[0].window_start;
+    const rateWindow = (await client.query(
+      `SELECT bucket.window_start,
+              GREATEST(1, CEIL(EXTRACT(EPOCH FROM bucket.window_start + INTERVAL '1 hour' - clock_timestamp())))::int AS retry_after
+       FROM (SELECT date_trunc('hour', clock_timestamp()) AS window_start) bucket`,
+    )).rows[0];
+    const windowStart = rateWindow.window_start;
     await client.query(
       "DELETE FROM partner_social_email_rate_limits WHERE window_start < clock_timestamp() - INTERVAL '24 hours'",
     );
@@ -308,8 +315,11 @@ export function createPartnerStore(database = pool) {
       `SELECT COALESCE(SUM(send_count), 0)::int AS send_count
        FROM partner_social_email_rate_limits WHERE application_id = $1 AND window_start = $2`,
       [applicationId, windowStart]);
-    if (recipient.rows[0].send_count > 3 || application.rows[0].send_count > 100) {
-      throw new PartnerError(429, "invitation_rate_limit", "Limite de convites por e-mail excedido.", { "Retry-After": "3600" });
+    if (recipient.rows[0].send_count > SOCIAL_EMAIL_RECIPIENT_HOURLY_LIMIT ||
+        application.rows[0].send_count > SOCIAL_EMAIL_APPLICATION_HOURLY_LIMIT) {
+      throw new PartnerError(429, "invitation_rate_limit", "Limite de convites por e-mail excedido.", {
+        "Retry-After": String(rateWindow.retry_after),
+      });
     }
   }
 
@@ -1582,8 +1592,8 @@ export function createPartnerStore(database = pool) {
             row.token_hash !== preview.invitation_token_hash_snapshot ||
             !tribe || !partnerTribe || partnerTribe.social_tribe_id !== identity.social_tribe_id || !activeLink ||
             !event || event.cancelled_at || participant?.status !== "active" ||
-            application.partner.status !== "active" || application.app.status !== "active" ||
-            !application.app.scopes.includes("invitations:write") || !tribe.name ||
+             application.partner_status !== "active" || application.application_status !== "active" ||
+             !application.application_scopes.includes("invitations:write") || !tribe.name ||
             row.updated_at.getTime() !== preview.invitation_updated_at_snapshot.getTime() ||
             event.title !== preview.event_title_snapshot || tribe.name !== preview.social_tribe_name_snapshot ||
             identity.social_tribe_id !== preview.social_tribe_id_snapshot) {

@@ -74,7 +74,7 @@
       "parameters": [{ "$ref": "#/components/parameters/ExternalTribeId" }],
       "post": {
         "operationId": "resendSocialTribeProvisioningConfirmation", "summary": "Reenviar confirmação pendente",
-        "description": "Exige organizers:write e moderators:write. Rotaciona o token anterior; limite de até 3 mensagens por destinatário por hora e 100 por aplicação por hora.",
+        "description": "Exige organizers:write e moderators:write. Rotaciona o token anterior; limite de até 5 mensagens por destinatário por hora e 100 por aplicação por hora.",
         "security": [{ "partnerApiKey": [] }],
         "responses": { "202": { "description": "Novo envio enfileirado" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/RateLimited" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }
       }
@@ -157,7 +157,7 @@
       "parameters": [{ "$ref": "#/components/parameters/ExternalEventId" }],
       "post": {
         "operationId": "createPartnerSocialMemberInvitation", "summary": "Convidar individualmente um participante para a tribo social do evento",
-        "description": "Exige invitations:write. Requer participante ativo e vínculo social ativo do evento. O convite não cria membership até o destinatário aceitar autenticado na conta correspondente ao e-mail. Idempotente por (externalEventId, externalInvitationId); até 3 envios por destinatário/aplicação/hora e 100 por aplicação/hora.",
+        "description": "Exige invitations:write. Requer participante ativo e vínculo social ativo do evento. O convite não cria membership até o destinatário aceitar autenticado na conta correspondente ao e-mail. Idempotente por (externalEventId, externalInvitationId); até 5 envios por destinatário/aplicação/hora e 100 por aplicação/hora.",
         "security": [{ "partnerApiKey": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationInput" } } } },
         "responses": { "202": { "description": "Convite enfileirado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationResult" } } } }, "200": { "description": "Convite idempotente existente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PartnerSocialInvitationResult" } } } }, "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Error" }, "405": { "$ref": "#/components/responses/MethodNotAllowed" } }

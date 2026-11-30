@@ -498,7 +498,7 @@ membership. Os endpoints sociais `/api/partner-social-invitations/preview`,
 por um usuário. Os tokens são de uso único, armazenados em hash, expiram em sete dias
 e são invalidados no reenvio.
 
-O envio inicial e cada reenvio contam para os limites persistentes de **3 mensagens
+O envio inicial e cada reenvio contam para os limites persistentes de **5 mensagens
 por destinatário por aplicação por hora** e **100 por aplicação por hora**. Limites são
 serializados no banco para não serem ultrapassados por chamadas concorrentes. Uma
 resposta `429 invitation_rate_limit` inclui `Retry-After`.

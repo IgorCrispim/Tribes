@@ -327,10 +327,17 @@ integrationTest("Partner social provisioning confirms moderator, sends member in
   assert.equal((await partnerCall(resendPath, { method: "POST" })).response.status, 202);
   await waitForPartnerEmailGeneration(pool, rateInvitationId, 3);
   latestRateToken = await waitForEmailToken(rateInvitation.email, 12_000, latestRateToken);
+  assert.equal((await partnerCall(resendPath, { method: "POST" })).response.status, 202);
+  await waitForPartnerEmailGeneration(pool, rateInvitationId, 4);
+  latestRateToken = await waitForEmailToken(rateInvitation.email, 12_000, latestRateToken);
+  assert.equal((await partnerCall(resendPath, { method: "POST" })).response.status, 202);
+  await waitForPartnerEmailGeneration(pool, rateInvitationId, 5);
+  latestRateToken = await waitForEmailToken(rateInvitation.email, 12_000, latestRateToken);
   const overLimit = await partnerCall(resendPath, { method: "POST" });
   assert.equal(overLimit.response.status, 429, "creation and resends share the per-recipient hourly cap");
   assert.equal(overLimit.data.code, "invitation_rate_limit");
-  assert.ok(overLimit.response.headers.get("retry-after"));
+  const retryAfter = Number(overLimit.response.headers.get("retry-after"));
+  assert.ok(retryAfter >= 1 && retryAfter <= 3600);
 
   const rateInvitationRow = (await pool.query(
     `SELECT status, token_hash IS NULL AS token_missing, token_expires_at
@@ -348,7 +355,7 @@ integrationTest("Partner social provisioning confirms moderator, sends member in
     [app.id, createHash("sha256").update(rateInvitation.email).digest("hex")]);
   assert.equal((await partnerCall(resendPath, { method: "POST" })).response.status, 202,
     "an expired invitation can be resent with a new token generation");
-  await waitForPartnerEmailGeneration(pool, rateInvitationId, 4);
+  await waitForPartnerEmailGeneration(pool, rateInvitationId, 6);
   const replacementRateToken = await waitForEmailToken(rateInvitation.email, 12_000, latestRateToken);
   assert.notEqual(replacementRateToken, latestRateToken, "resending rotates the one-time token");
   const replacementTokenRow = (await pool.query(
