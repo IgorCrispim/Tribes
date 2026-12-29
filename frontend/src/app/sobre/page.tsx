@@ -1,6 +1,8 @@
 import { Check, X, MapPin, MessageCircleOff, Users } from "lucide-react";
 import { COMPARISON_ROWS } from "@/lib/tribes-data";
 import { PageIntro, PageShell } from "@/components/tribes/page-shell";
+import { buildPageMetadata } from "@/lib/page-metadata";
+import { PAGES } from "@/lib/site-routes.mjs";
 
 const problems = [
   { icon: MapPin, title: "É difícil encontrar sua galera", text: "Comunidades costumam ficar escondidas em convites fechados. Quem começa um hobby novo nem sempre sabe onde procurar." },
@@ -8,13 +10,15 @@ const problems = [
   { icon: Users, title: "Começar do zero pode intimidar", text: "Entrar em um grupo antigo de desconhecidos é difícil sem acolhimento e atividades pensadas para iniciantes." },
 ];
 
+export const metadata = buildPageMetadata("/sobre");
+
 export default function AboutPage() {
   return (
     <PageShell>
       <PageIntro
         eyebrow="Por que Tribes"
-        title="Menos conversa perdida. Mais experiências compartilhadas."
-        description="A Tribes nasceu para aproximar pessoas por interesses em comum e transformar comunidades digitais em encontros que acontecem de verdade."
+        title={PAGES["/sobre"].heading}
+        description={PAGES["/sobre"].description}
       />
       <section className="mx-auto grid max-w-6xl gap-5 px-4 py-12 md:grid-cols-3 sm:px-6">
         {problems.map(({ icon: Icon, title, text }) => (

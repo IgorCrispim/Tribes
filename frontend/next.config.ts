@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { NOINDEX_PATH_PREFIXES } from "./src/lib/site-routes.mjs";
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
@@ -25,6 +26,10 @@ const nextConfig: NextConfig = {
           ...(process.env.NODE_ENV === "production" ? [{ key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" }] : []),
         ],
       },
+      ...NOINDEX_PATH_PREFIXES.map((prefix) => ({
+        source: `${prefix}/:path*`,
+        headers: [{ key: "X-Robots-Tag", value: "noindex" }],
+      })),
     ];
   },
   async rewrites() {
