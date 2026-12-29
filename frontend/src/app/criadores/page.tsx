@@ -1,10 +1,14 @@
 import { PageIntro, PageShell } from "@/components/tribes/page-shell";
 import { TribesMark } from "@/components/tribes/tribes-mark";
+import { buildPageMetadata } from "@/lib/page-metadata";
+import { PAGES } from "@/lib/site-routes.mjs";
+
+export const metadata = buildPageMetadata("/criadores");
 
 export default function CreatorsPage() {
   return (
     <PageShell>
-      <PageIntro eyebrow="Por trás da ideia" title="Quem criou a Tribes?" description="Um projeto construído para aproximar pessoas, transformar interesses em comunidades e tirar encontros do papel." />
+      <PageIntro eyebrow="Por trás da ideia" title={PAGES["/criadores"].heading} description={PAGES["/criadores"].description} />
       <section className="mx-auto max-w-3xl px-4 pb-20 pt-10 sm:px-6">
         <div className="rounded-3xl border border-border bg-card p-8 text-center shadow-[0_12px_35px_rgba(65,35,30,0.06)] sm:p-12">
           <div className="mx-auto flex size-16 items-center justify-center rounded-2xl bg-primary/10"><TribesMark className="size-10" /></div>

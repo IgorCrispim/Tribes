@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
 import { Label } from "@/components/ui/label";
+import { MINIMUM_AGE } from "@/lib/age-policy";
 import { PASSWORD_HINT, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, passwordPolicyError } from "@/lib/password-policy";
 import { ThemeToggle } from "@/components/theme/theme-toggle";
 import { clearInvitationToken, getInvitationToken } from "@/lib/invitation-token";
@@ -122,6 +123,10 @@ export function RegistrationConfirmationForm() {
               <Label htmlFor="password-confirmation">Confirme sua senha</Label>
               <PasswordInput id="password-confirmation" value={passwordConfirmation} onChange={(event) => setPasswordConfirmation(event.target.value)} minLength={PASSWORD_MIN_LENGTH} maxLength={PASSWORD_MAX_LENGTH} autoComplete="new-password" required />
             </div>
+            <label className="flex items-start gap-3 text-sm">
+              <input type="checkbox" required className="mt-0.5 size-4 shrink-0 accent-primary" />
+              <span>Tenho {MINIMUM_AGE} anos ou mais</span>
+            </label>
             {error && <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
             <Button type="submit" disabled={submitting} className="h-11 w-full rounded-xl font-semibold">
               {submitting && <LoaderCircle className="size-4 animate-spin" />}

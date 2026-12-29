@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { BarChart3 } from "lucide-react";
 import { TribesMark } from "@/components/tribes/tribes-mark";
+import { CookiePreferencesButton } from "@/components/analytics/cookie-preferences-button";
+import { PRIVACY_PATH } from "@/lib/site-routes.mjs";
 
 export function SiteFooter() {
   return (
@@ -13,6 +15,8 @@ export function SiteFooter() {
           <Link href="/faq" className="transition-colors hover:text-foreground">Dúvidas</Link>
           <Link href="/criadores" className="transition-colors hover:text-foreground">Criadores</Link>
           <Link href="/metricas" className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"><BarChart3 className="size-3.5" /> Métricas</Link>
+          <Link href={PRIVACY_PATH} className="transition-colors hover:text-foreground">Privacidade</Link>
+          <CookiePreferencesButton className="cursor-pointer transition-colors hover:text-foreground" />
         </nav>
       </div>
     </footer>

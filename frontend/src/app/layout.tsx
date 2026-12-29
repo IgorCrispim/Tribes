@@ -5,6 +5,8 @@ import Script from "next/script";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme/theme-provider";
 import { RouteStateReset } from "@/components/navigation/route-state-reset";
+import { Analytics } from "@/components/analytics/analytics";
+import { PAGES, SITE_URL } from "@/lib/site-routes.mjs";
 
 const jakarta = Plus_Jakarta_Sans({
   variable: "--font-heading-sans",
@@ -23,9 +25,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
   title: "Tribes",
-  description:
-    "A rede social feita para conectar pessoas pelos mesmos hobbies e organizar encontros reais, presenciais ou online, sem bagunça no chat.",
+  description: PAGES["/"].description,
   icons: {
     icon: "/tribes-mark-light.png",
     shortcut: "/tribes-mark-light.png",
@@ -59,6 +61,7 @@ export default function RootLayout({
         </Script>
       </head>
       <body className="min-h-full flex flex-col bg-background text-foreground selection:bg-primary/15 selection:text-primary">
+        <Analytics />
         <ThemeProvider>
           <Suspense fallback={<div className="min-h-screen" aria-hidden="true" />}>
             <RouteStateReset>{children}</RouteStateReset>

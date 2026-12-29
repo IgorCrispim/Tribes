@@ -15,6 +15,7 @@ import { getInvitationToken } from "@/lib/invitation-token";
 import { getParticipantClaimSession, onSocialSessionReady } from "@/lib/partner-participant-claim-session";
 import { getPartnerSocialInvitationToken, getPartnerSocialProvisionToken } from "@/lib/partner-social-session";
 import { safeInternalDestination } from "@/lib/safe-next.mjs";
+import { PAGES } from "@/lib/site-routes.mjs";
 
 export function AuthForm({ mode }: { mode: "login" | "register" }) {
   const router = useRouter();
@@ -87,13 +88,13 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
           tribes
         </Link>
         <h1 className="mt-8 font-heading text-2xl font-extrabold">
-          {registering ? registrationRequested ? "Confira seu e-mail" : "Crie sua conta" : "Entre na sua conta"}
+          {registering ? registrationRequested ? "Confira seu e-mail" : PAGES["/cadastro"].heading : "Entre na sua conta"}
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           {registering
             ? registrationRequested
               ? registrationMessage
-              : "Informe seu e-mail e enviaremos um link para criar sua senha."
+              : PAGES["/cadastro"].description
             : "Suas tribos e conversas estão esperando por você."}
         </p>
         {registrationRequested && getParticipantClaimSession() && <p role="status" className="mt-3 rounded-xl bg-muted/60 px-3 py-2 text-sm text-muted-foreground">
@@ -102,7 +103,12 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
         {registrationRequested && (getPartnerSocialProvisionToken() || getPartnerSocialInvitationToken()) && <p role="status" className="mt-3 rounded-xl bg-muted/60 px-3 py-2 text-sm text-muted-foreground">
           Depois de confirmar o cadastro no e-mail, volte para esta aba para concluir a confirmação da tribo ou aceitar o convite.
         </p>}
-        {!registrationRequested && <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+        {!registrationRequested && <form
+          // Sem action, o form_start do Analytics envia a URL inteira da página, com a query.
+          action={registering ? "/cadastro" : "/entrar"}
+          onSubmit={handleSubmit}
+          className="mt-6 space-y-4"
+        >
           <div className="space-y-1.5">
             <Label htmlFor="email">E-mail</Label>
             <Input id="email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" maxLength={254} required />
